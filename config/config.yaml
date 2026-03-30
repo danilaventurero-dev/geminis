@@ -1,0 +1,27 @@
+# Sample configuration file for Sports Betting API Integration
+# Environment variables will override these values
+
+api:
+  api_url: "https://api-football-v1.p.rapidapi.com/v3"
+  api_key: "your-api-key-here"
+  connection_timeout: 5
+  read_timeout: 30
+  max_retries: 5
+  rate_limit_per_minute: 100
+
+database:
+  host: "localhost"
+  port: 5432
+  database: "sports_betting"
+  user: "postgres"
+  password: "your-password-here"
+  min_pool_size: 5
+  max_pool_size: 20
+  query_timeout: 30
+
+logging:
+  level: "INFO"
+  format: "json"
+  log_file: "logs/app.log"
+  max_file_size_mb: 100
+  backup_count: 5

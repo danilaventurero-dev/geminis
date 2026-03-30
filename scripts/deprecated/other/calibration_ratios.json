@@ -1,0 +1,42 @@
+{
+  "version": "1.0",
+  "trained_on_matches": 158,
+  "league_id": "a704f427-9cb6-4b2a-8581-8722aa927e4f",
+  "buckets": [
+    {
+      "range": "[0.0, 2.0)",
+      "ratio": 1.353,
+      "sample_count": 37,
+      "avg_predicted": 1.54,
+      "avg_real": 2.08
+    },
+    {
+      "range": "[2.0, 2.5)",
+      "ratio": 1.146,
+      "sample_count": 36,
+      "avg_predicted": 2.25,
+      "avg_real": 2.58
+    },
+    {
+      "range": "[2.5, 3.0)",
+      "ratio": 0.903,
+      "sample_count": 30,
+      "avg_predicted": 2.73,
+      "avg_real": 2.47
+    },
+    {
+      "range": "[3.0, 3.5)",
+      "ratio": 0.897,
+      "sample_count": 31,
+      "avg_predicted": 3.24,
+      "avg_real": 2.9
+    },
+    {
+      "range": "[3.5, 10.0)",
+      "ratio": 0.83,
+      "sample_count": 24,
+      "avg_predicted": 4.07,
+      "avg_real": 3.38
+    }
+  ]
+}

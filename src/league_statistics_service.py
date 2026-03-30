@@ -1,0 +1,156 @@
+"""
+League Statistics Service for calculating league-wide averages.
+
+This service calculates average goals and xG for leagues to normalize
+team performance metrics.
+"""
+
+import logging
+from typing import Optional
+from uuid import UUID
+
+from sqlalchemy import select, and_, func
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.database_manager import DatabaseManager
+from src.db_models import MatchORM
+from src.prediction_models import LeagueAverages
+
+
+logger = logging.getLogger(__name__)
+
+
+class LeagueStatisticsService:
+    """Service for calculating league-wide statistics."""
+    
+    def __init__(self, db_manager: DatabaseManager):
+        """
+        Initialize the service with database access.
+        
+        Args:
+            db_manager: DatabaseManager instance for database operations
+        """
+        self.db_manager = db_manager
+        logger.info("LeagueStatisticsService initialized")
+    
+    async def get_league_averages(
+        self,
+        league_id: UUID,
+        season: int
+    ) -> LeagueAverages:
+        """
+        Calculate league averages for a season.
+        
+        Uses league_mapping to find all league_ids that belong to the same
+        canonical league, allowing historical data from different seasons/sources.
+        
+        Returns null for all averages if the league has no finished matches
+        in that season.
+        
+        Args:
+            league_id: UUID of the league
+            season: Season year
+            
+        Returns:
+            LeagueAverages with calculated averages
+        """
+        logger.debug(f"Calculating league averages for league {league_id}, season {season}")
+        
+        async with self.db_manager._get_session() as session:
+            from src.db_models import LeagueORM
+            from sqlalchemy import text
+            
+            # Get canonical league name and all related league_ids
+            mapping_query = text("""
+                SELECT lm1.league_id
+                FROM league_mapping lm1
+                WHERE lm1.canonical_league_name = (
+                    SELECT canonical_league_name 
+                    FROM league_mapping 
+                    WHERE league_id = :league_id
+                )
+            """)
+            mapping_result = await session.execute(mapping_query, {'league_id': league_id})
+            related_league_ids = [row[0] for row in mapping_result.fetchall()]
+            
+            # If no mapping found, use original league_id
+            if not related_league_ids:
+                logger.debug(f"No mapping found for {league_id}, using original ID")
+                related_league_ids = [league_id]
+            else:
+                logger.debug(f"Found {len(related_league_ids)} related league_ids for {league_id}")
+            
+            # For national teams: expand to all national team competitions
+            league_ctx_query = text("SELECT team_type FROM leagues WHERE id = :league_id")
+            league_ctx_result = await session.execute(league_ctx_query, {'league_id': league_id})
+            league_ctx_row = league_ctx_result.fetchone()
+            if league_ctx_row and league_ctx_row[0] == 'national_team':
+                nt_leagues_query = text("SELECT id FROM leagues WHERE team_type = 'national_team'")
+                nt_result = await session.execute(nt_leagues_query)
+                nt_ids = [row[0] for row in nt_result.fetchall()]
+                if nt_ids:
+                    related_league_ids = nt_ids
+                    logger.debug(f"National team: expanded to {len(related_league_ids)} leagues")
+            
+            # Determine season start date to filter out old seasons
+            from src.season_utils import get_season_start_date
+            
+            # Get league external_id to determine season type
+            league_info_query = text("""
+                SELECT external_id, season FROM leagues WHERE id = :league_id
+            """)
+            league_info_result = await session.execute(league_info_query, {'league_id': league_id})
+            league_info = league_info_result.fetchone()
+            
+            if league_info:
+                if league_ctx_row and league_ctx_row[0] == 'national_team':
+                    from datetime import timedelta, datetime as dt
+                    season_start = dt.now() - timedelta(days=730)
+                else:
+                    season_start = get_season_start_date(league_info.season, league_info.external_id)
+            else:
+                # Fallback: use July of the season year
+                season_start = get_season_start_date(season)
+            
+            logger.debug(f"Season start filter: {season_start}")
+            
+            # Query all finished matches from ALL related leagues (FT = Full Time)
+            # Filter by season start date to exclude old seasons
+            query = select(MatchORM).where(
+                and_(
+                    MatchORM.league_id.in_(related_league_ids),
+                    MatchORM.status == 'FT',
+                    MatchORM.fecha >= season_start,
+                )
+            )
+            
+            result = await session.execute(query)
+            matches = result.scalars().all()
+            
+            if not matches:
+                return LeagueAverages(
+                    league_id=league_id,
+                    season=season,
+                    league_avg_home_goals=None,
+                    league_avg_away_goals=None,
+                    league_avg_home_xg=None,
+                    league_avg_away_xg=None,
+                    matches_count=0
+                )
+            
+            # Calculate averages (goals + xG where available)
+            home_goals = [m.home_goals for m in matches if m.home_goals is not None]
+            away_goals = [m.away_goals for m in matches if m.away_goals is not None]
+            # xG: excluir partidos con xG nulo
+            home_xg = [float(m.home_xg) for m in matches if m.home_xg is not None]
+            away_xg = [float(m.away_xg) for m in matches if m.away_xg is not None]
+            
+            return LeagueAverages(
+                league_id=league_id,
+                season=season,
+                league_avg_home_goals=sum(home_goals) / len(home_goals) if home_goals else None,
+                league_avg_away_goals=sum(away_goals) / len(away_goals) if away_goals else None,
+                league_avg_home_xg=sum(home_xg) / len(home_xg) if home_xg else None,
+                league_avg_away_xg=sum(away_xg) / len(away_xg) if away_xg else None,
+                matches_count=len(matches)
+            )

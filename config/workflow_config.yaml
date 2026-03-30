@@ -1,0 +1,68 @@
+# Automated Daily Workflow Configuration
+
+# Edge threshold for value bet detection (5%)
+edge_threshold: 0.05
+
+# Scraper settings
+scraper:
+  primary: betsson
+  delay_between_requests: 3  # seconds
+  max_retries: 3
+  timeout: 30  # seconds
+  user_agents:
+    - "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    - "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+    - "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+
+# Scheduling
+schedule:
+  daily_workflow_time: "09:00"  # Run daily at 9 AM
+  closing_odds_minutes_before: 15  # Fetch closing odds 15 min before kickoff
+  result_check_hours_after: 3  # Check results 3 hours after kickoff
+
+# Synced leagues/competitions
+synced_competitions:
+  - "La Liga"
+  - "Premier League"
+  - "Bundesliga"
+  - "Serie A"
+  - "Champions League"
+
+# Database retry settings
+database:
+  max_retries: 3
+  retry_backoff_base: 2  # Exponential backoff: 2^attempt seconds
+
+# Logging
+logging:
+  level: INFO
+  format: json
+  file: logs/workflow.log
+
+# Alerting
+alerts:
+  enabled: false
+  
+  # Email notifications for critical errors
+  email:
+    enabled: false
+    recipients: []
+    smtp_host: "smtp.gmail.com"
+    smtp_port: 587
+    smtp_username: ""
+    smtp_password: ""
+    smtp_from: ""
+  
+  # Slack webhook integration for workflow summaries
+  slack:
+    enabled: false
+    webhook_url: ""
+  
+  # Discord webhook integration for workflow summaries
+  discord:
+    enabled: false
+    webhook_url: ""
+  
+  # Alert thresholds
+  execution_time_threshold_minutes: 30  # Alert if workflow takes longer than this
+  zero_bets_consecutive_days_threshold: 3  # Alert if zero bets for this many days

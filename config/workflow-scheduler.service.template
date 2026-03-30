@@ -1,0 +1,51 @@
+# Systemd Service Template for Workflow Scheduler
+# 
+# Installation Instructions:
+# 1. Copy this file to /etc/systemd/system/workflow-scheduler.service
+# 2. Replace placeholders with actual values:
+#    - YOUR_USERNAME: Your system username
+#    - /path/to/your/project: Absolute path to project directory
+#    - /path/to/your/venv: Absolute path to Python virtual environment
+# 3. Run: sudo systemctl daemon-reload
+# 4. Run: sudo systemctl enable workflow-scheduler
+# 5. Run: sudo systemctl start workflow-scheduler
+
+[Unit]
+Description=Automated Daily Workflow Scheduler for Sports Betting Value Detection
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=YOUR_USERNAME
+Group=YOUR_USERNAME
+WorkingDirectory=/path/to/your/project
+
+# Environment variables
+Environment="PATH=/path/to/your/venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+EnvironmentFile=/path/to/your/project/.env
+
+# Execute scheduler
+ExecStart=/path/to/your/venv/bin/python scripts/run_scheduler.py
+
+# Restart policy
+Restart=always
+RestartSec=10
+StartLimitInterval=200
+StartLimitBurst=5
+
+# Logging
+StandardOutput=append:/path/to/your/project/logs/scheduler.log
+StandardError=append:/path/to/your/project/logs/scheduler.log
+SyslogIdentifier=workflow-scheduler
+
+# Security hardening (optional)
+# NoNewPrivileges=true
+# PrivateTmp=true
+# ProtectSystem=strict
+# ProtectHome=true
+# ReadWritePaths=/path/to/your/project/logs
+
+[Install]
+WantedBy=multi-user.target
