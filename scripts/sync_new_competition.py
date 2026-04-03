@@ -26,12 +26,59 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dotenv import load_dotenv
 load_dotenv()
 
+import structlog
 from src.database_manager import DatabaseManager
 from src.config_models import DatabaseConfig, APIConfig
 from src.api_client import APIClient
 from src.name_normalizer import normalize_name
 from src.domain.services.competitive_context_classifier import CompetitiveContextClassifier
 from sqlalchemy import text
+
+logger = structlog.get_logger()
+
+
+def _get_team_resolution_service(db):
+    """Create TeamResolutionService if canonical team tables are available.
+
+    Returns None if the tables don't exist yet (pre-migration).
+    """
+    try:
+        from src.infrastructure.database.canonical_team_repository import (
+            CanonicalTeamRepositoryImpl,
+        )
+        from src.domain.services.team_resolution_service import (
+            TeamResolutionService,
+        )
+        repo = CanonicalTeamRepositoryImpl(db)
+        return TeamResolutionService(repo)
+    except Exception:
+        return None
+
+
+async def _resolve_team_canonical(team_svc, source, api_team_id, team_name, season, country):
+    """Resolve a team via TeamResolutionService, returning canonical_team.id.
+
+    Returns None if team_svc is None or resolution fails.
+    """
+    if team_svc is None:
+        return None
+    try:
+        canonical_team = await team_svc.resolve(
+            source=source,
+            external_id=str(api_team_id),
+            season=season,
+            provider_name=team_name,
+            country=country,
+        )
+        return canonical_team.id
+    except Exception as exc:
+        logger.warning(
+            "team_canonical_resolution_failed",
+            team_name=team_name,
+            external_id=str(api_team_id),
+            error=str(exc),
+        )
+        return None
 
 
 async def discover_tomorrow(api, db):
@@ -199,6 +246,13 @@ async def sync_competition(api, db, league_id, season, dry_run=False):
     updated_count = 0
     skipped_count = 0
 
+    # Try to use TeamResolutionService for canonical team resolution
+    team_svc = _get_team_resolution_service(db)
+    if team_svc:
+        print("  📋 Usando TeamResolutionService para resolución canónica de equipos")
+    else:
+        print("  ⚠️  TeamResolutionService no disponible, usando team_external_mappings")
+
     async with db._get_session() as session:
         for fixture in fixtures:
             fid = fixture["fixture"]["id"]
@@ -232,31 +286,47 @@ async def sync_competition(api, db, league_id, season, dry_run=False):
                     skipped_count += 1
                 continue
 
-            # Resolve team UUIDs
+            # Resolve team UUIDs via canonical model (preferred) or legacy fallback
             home_uuid = None
             away_uuid = None
-            for role, api_tid, tname in [("home", home_api_id, home_name),
-                                          ("away", away_api_id, away_name)]:
-                r_tm = await session.execute(text(
-                    "SELECT internal_team_id FROM team_external_mappings "
-                    "WHERE source = 'api_football' AND external_id = :eid LIMIT 1"
-                ), {"eid": str(api_tid)})
-                tm_row = r_tm.fetchone()
-                if tm_row:
-                    tid = tm_row[0]
-                else:
-                    tid = uuid4()
-                    tnorm = normalize_name(tname)
-                    await session.execute(text("""
-                        INSERT INTO team_external_mappings
-                            (internal_team_id, source, external_id, team_name, team_name_normalized, season)
-                        VALUES (:tid, 'api_football', :eid, :tname, :tnorm, :season)
-                        ON CONFLICT DO NOTHING
-                    """), {"tid": tid, "eid": str(api_tid), "tname": tname, "tnorm": tnorm, "season": season})
-                if role == "home":
-                    home_uuid = tid
-                else:
-                    away_uuid = tid
+
+            if team_svc:
+                # Canonical path: resolve via TeamResolutionService
+                home_uuid = await _resolve_team_canonical(
+                    team_svc, "api_football", home_api_id, home_name, season, country
+                )
+                away_uuid = await _resolve_team_canonical(
+                    team_svc, "api_football", away_api_id, away_name, season, country
+                )
+
+            # Legacy fallback: use team_external_mappings directly
+            if home_uuid is None or away_uuid is None:
+                for role, api_tid, tname in [("home", home_api_id, home_name),
+                                              ("away", away_api_id, away_name)]:
+                    r_tm = await session.execute(text(
+                        "SELECT internal_team_id FROM team_external_mappings "
+                        "WHERE source = 'api_football' AND external_id = :eid LIMIT 1"
+                    ), {"eid": str(api_tid)})
+                    tm_row = r_tm.fetchone()
+                    if tm_row:
+                        tid = tm_row[0]
+                    else:
+                        tid = uuid4()
+                        tnorm = normalize_name(tname)
+                        await session.execute(text("""
+                            INSERT INTO team_external_mappings
+                                (internal_team_id, source, external_id, team_name, team_name_normalized, season)
+                            VALUES (:tid, 'api_football', :eid, :tname, :tnorm, :season)
+                            ON CONFLICT DO NOTHING
+                        """), {"tid": tid, "eid": str(api_tid), "tname": tname, "tnorm": tnorm, "season": season})
+                    if role == "home" and home_uuid is None:
+                        home_uuid = tid
+                    elif role == "away" and away_uuid is None:
+                        away_uuid = tid
+
+            # PRE-PERSIST VALIDATION (R13.2, R13.3):
+            # After migration completes and canonical_league_id becomes NOT NULL,
+            # reject fixtures that cannot resolve to a canonical league + two canonical teams.
 
             # Insert match
             home_norm = normalize_name(home_name)

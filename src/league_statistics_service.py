@@ -41,8 +41,10 @@ class LeagueStatisticsService:
         """
         Calculate league averages for a season.
         
-        Uses league_mapping to find all league_ids that belong to the same
-        canonical league, allowing historical data from different seasons/sources.
+        Uses canonical model (league_source_mappings + canonical_leagues) to find
+        all league_ids that belong to the same canonical league, allowing historical
+        data from different seasons/sources. Falls back to legacy league_mapping
+        table if canonical tables don't exist or return no results (R7.5).
         
         Returns null for all averages if the league has no finished matches
         in that season.
@@ -60,25 +62,69 @@ class LeagueStatisticsService:
             from src.db_models import LeagueORM
             from sqlalchemy import text
             
-            # Get canonical league name and all related league_ids
-            mapping_query = text("""
-                SELECT lm1.league_id
-                FROM league_mapping lm1
-                WHERE lm1.canonical_league_name = (
-                    SELECT canonical_league_name 
-                    FROM league_mapping 
-                    WHERE league_id = :league_id
-                )
-            """)
-            mapping_result = await session.execute(mapping_query, {'league_id': league_id})
-            related_league_ids = [row[0] for row in mapping_result.fetchall()]
+            # Try canonical model first (league_source_mappings + canonical_leagues)
+            # R7.2: Resolve related league IDs through LeagueSourceMapping + CanonicalLeague
+            related_league_ids = []
+            try:
+                canonical_query = text("""
+                    SELECT l.id
+                    FROM leagues l
+                    JOIN league_source_mappings lsm
+                        ON lsm.external_id = l.external_id AND lsm.season = l.season
+                    WHERE lsm.canonical_league_id = (
+                        SELECT lsm2.canonical_league_id
+                        FROM leagues l2
+                        JOIN league_source_mappings lsm2
+                            ON lsm2.external_id = l2.external_id AND lsm2.season = l2.season
+                        WHERE l2.id = :league_id
+                        LIMIT 1
+                    )
+                """)
+                canonical_result = await session.execute(canonical_query, {'league_id': league_id})
+                related_league_ids = [row[0] for row in canonical_result.fetchall()]
+                if related_league_ids:
+                    logger.debug(
+                        f"Canonical model: found {len(related_league_ids)} related league_ids "
+                        f"for {league_id}"
+                    )
+            except Exception as exc:
+                # Tables may not exist yet (pre-migration) — fall through to legacy
+                logger.debug(f"Canonical tables unavailable: {exc}")
             
-            # If no mapping found, use original league_id
+            # R7.5: Fallback to legacy league_mapping if canonical model returns nothing
+            # DEPRECATED: league_mapping table is deprecated. This fallback will be removed
+            # once all leagues are fully migrated to the canonical model.
+            if not related_league_ids:
+                try:
+                    legacy_query = text("""
+                        SELECT lm1.league_id
+                        FROM league_mapping lm1
+                        WHERE lm1.canonical_league_name = (
+                            SELECT canonical_league_name 
+                            FROM league_mapping 
+                            WHERE league_id = :league_id
+                        )
+                    """)
+                    legacy_result = await session.execute(legacy_query, {'league_id': league_id})
+                    related_league_ids = [row[0] for row in legacy_result.fetchall()]
+                    if related_league_ids:
+                        logger.warning(
+                            "DEPRECATED: Using legacy league_mapping table for league %s. "
+                            "Migrate to canonical model (league_source_mappings + canonical_leagues). "
+                            "The league_mapping table will be removed in a future release.",
+                            league_id,
+                        )
+                        logger.debug(
+                            f"Legacy league_mapping: found {len(related_league_ids)} related "
+                            f"league_ids for {league_id}"
+                        )
+                except Exception as exc:
+                    logger.debug(f"Legacy league_mapping unavailable: {exc}")
+            
+            # If neither model found mappings, use original league_id
             if not related_league_ids:
                 logger.debug(f"No mapping found for {league_id}, using original ID")
                 related_league_ids = [league_id]
-            else:
-                logger.debug(f"Found {len(related_league_ids)} related league_ids for {league_id}")
             
             # For national teams: expand to all national team competitions
             league_ctx_query = text("SELECT team_type FROM leagues WHERE id = :league_id")

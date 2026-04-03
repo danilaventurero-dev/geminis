@@ -89,14 +89,44 @@ async def run_complete_workflow_with_auto_odds(high_confidence_only: bool = Fals
         chile_offset = get_current_chile_offset()
         
         print(f"\n{'='*80}")
-        print(f"WORKFLOW CON ODDS AUTOMÁTICAS - {today_chile} ({chile_offset})")
+        print(f"WORKFLOW CON ODDS AUTOMATICAS - {today_chile} ({chile_offset})")
         if high_confidence_only:
             print("MODO: Alta Confianza (solo ligas con >=50 partidos historicos)")
         print(f"{'='*80}\n")
         
-        # PASO 0A: Validar integridad de mappings y datos históricos
+        # PASO 0-PRE: PREFLIGHT VALIDATION (automatic)
         print(f"{'='*80}")
-        print("PASO 0A: VALIDACIÓN DE INTEGRIDAD")
+        print("PREFLIGHT: VALIDACION DE DATA READINESS")
+        print(f"{'='*80}\n")
+        
+        from src.domain.services.preflight_validator import run_preflight
+        preflight_result = await run_preflight(db, api_client, today_chile)
+        
+        ready_count = len(preflight_result.ready)
+        blocked_count = len(preflight_result.blocked)
+        fixes = preflight_result.total_auto_fixes
+        
+        print(f"  Partidos listos: {ready_count}")
+        if fixes > 0:
+            print(f"  Auto-fixes aplicados: {fixes}")
+            for mr in preflight_result.ready + preflight_result.blocked:
+                for fix in mr.auto_fixes:
+                    print(f"    {mr.home_team} vs {mr.away_team}: {fix}")
+        if blocked_count > 0:
+            print(f"  Partidos bloqueados: {blocked_count}")
+            for mr in preflight_result.blocked:
+                issues_str = ", ".join(mr.issues) if mr.issues else "unknown"
+                print(f"    {mr.home_team} vs {mr.away_team}: {issues_str}")
+        if ready_count == 0 and blocked_count == 0:
+            print("  No hay partidos NS para hoy")
+        print()
+        
+        # Collect ready match IDs for filtering later
+        preflight_ready_ids = {str(mr.match_id) for mr in preflight_result.ready}
+        
+        # PASO 0A: Validar integridad de mappings y datos historicos
+        print(f"{'='*80}")
+        print("PASO 0A: VALIDACION DE INTEGRIDAD")
         print(f"{'='*80}\n")
         
         from src.timezone_utils import get_chile_day_range_utc
@@ -287,29 +317,63 @@ async def run_complete_workflow_with_auto_odds(high_confidence_only: bool = Fals
         # PASO 1: Obtener ligas con suficientes datos
         async with db._get_session() as session:
             if high_confidence_only:
-                query = text("""
-                    SELECT DISTINCT m.league_name
-                    FROM matches m
-                    WHERE m.status = 'NS'
-                    AND EXISTS (
-                        SELECT 1
-                        FROM matches m2
-                        WHERE m2.league_name = m.league_name
-                        AND m2.status = 'FT'
-                        AND m2.fecha >= '2025-07-01'
-                        GROUP BY m2.league_name
-                        HAVING COUNT(*) >= 50
-                    )
-                """)
-                result = await session.execute(query)
-                synced_competitions = [row[0] for row in result.fetchall()]
+                # Try canonical model first: filter by canonical_league_id
+                canonical_league_ids = []
+                synced_competitions = []
+                display_names = []
+                try:
+                    query = text("""
+                        SELECT DISTINCT m.canonical_league_id, cl.display_name
+                        FROM matches m
+                        JOIN canonical_leagues cl ON cl.id = m.canonical_league_id
+                        WHERE m.status = 'NS'
+                        AND cl.is_active = true
+                        AND EXISTS (
+                            SELECT 1
+                            FROM matches m2
+                            WHERE m2.canonical_league_id = m.canonical_league_id
+                            AND m2.status = 'FT'
+                            AND m2.fecha >= '2025-07-01'
+                            GROUP BY m2.canonical_league_id
+                            HAVING COUNT(*) >= 50
+                        )
+                    """)
+                    result = await session.execute(query)
+                    rows = result.fetchall()
+                    canonical_league_ids = [row[0] for row in rows]
+                    display_names = [row[1] for row in rows]
+                except Exception:
+                    canonical_league_ids = []
+
+                # Fallback: if canonical_league_id is NULL on any NS match, or no results,
+                # fall back to league_name filtering
+                if not canonical_league_ids:
+                    query = text("""
+                        SELECT DISTINCT m.league_name
+                        FROM matches m
+                        WHERE m.status = 'NS'
+                        AND EXISTS (
+                            SELECT 1
+                            FROM matches m2
+                            WHERE m2.league_name = m.league_name
+                            AND m2.status = 'FT'
+                            AND m2.fecha >= '2025-07-01'
+                            GROUP BY m2.league_name
+                            HAVING COUNT(*) >= 50
+                        )
+                    """)
+                    result = await session.execute(query)
+                    synced_competitions = [row[0] for row in result.fetchall()]
+                    display_names = synced_competitions
                 
-                if synced_competitions:
-                    print(f"✓ Ligas con alta confianza: {', '.join(synced_competitions)}\n")
+                if canonical_league_ids or synced_competitions:
+                    print(f"✓ Ligas con alta confianza: {', '.join(display_names)}\n")
                 else:
                     print("❌ No hay ligas con suficientes datos históricos para hoy")
                     return
             else:
+                canonical_league_ids = []
+                synced_competitions = []
                 query = text("""
                     SELECT DISTINCT league_name 
                     FROM matches 
@@ -324,7 +388,11 @@ async def run_complete_workflow_with_auto_odds(high_confidence_only: bool = Fals
                 
                 print(f"Ligas detectadas: {', '.join(synced_competitions)}\n")
         
-        retriever = MatchRetriever(db, synced_competitions)
+        retriever = MatchRetriever(
+            db,
+            synced_competitions=synced_competitions or None,
+            canonical_league_ids=canonical_league_ids or None,
+        )
         matches = await retriever.get_todays_matches()
         
         if not matches:
@@ -682,6 +750,11 @@ async def run_complete_workflow_with_auto_odds(high_confidence_only: bool = Fals
             if match_id_str not in matches_odds:
                 continue
             
+            # Preflight filter: only process matches that passed readiness checks
+            if preflight_result.ready or preflight_result.blocked:
+                if match_id_str not in preflight_ready_ids:
+                    continue
+            
             # Cargar contexto competitivo de la liga
             from src.domain.models.competitive_context import CompetitiveContext, get_rules_for_context
             match_context = None
@@ -949,6 +1022,30 @@ async def run_complete_workflow_with_auto_odds(high_confidence_only: bool = Fals
             print("GUARDANDO PICKS EN BASE DE DATOS")
             print(f"{'='*80}\n")
             
+            # Determinar league_state para rutear picks
+            from src.domain.models.sandbox_models import SandboxPickData
+            from src.domain.models.league_lifecycle import LeagueState
+            from src.domain.services.league_health_evaluator import route_pick
+            from src.infrastructure.database.sandbox_repository import SandboxRepository
+            
+            sandbox_repo = SandboxRepository(db)
+            
+            # Build league_state map from canonical_leagues
+            league_state_map = {}  # canonical_league_id → LeagueState
+            try:
+                async with db._get_session() as session:
+                    r = await session.execute(text(
+                        "SELECT id, league_state FROM canonical_leagues"
+                    ))
+                    for row in r.fetchall():
+                        league_state_map[row[0]] = LeagueState(row[1]) if row[1] else LeagueState.ACTIVE
+            except Exception:
+                pass  # If fails, default to ACTIVE (production)
+            
+            production_count = 0
+            sandbox_count = 0
+            skipped_disabled = 0
+            
             async with db._get_session() as session:
                 for bet in value_bets:
                     match_info = next((m for m in matches if f"{m.home_team} vs {m.away_team}" == bet['match']), None)
@@ -956,88 +1053,129 @@ async def run_complete_workflow_with_auto_odds(high_confidence_only: bool = Fals
                     if not match_info:
                         continue
                     
-                    xg_total = bet['xg_home'] + bet['xg_away']
+                    # Get league_state for this match's canonical league
+                    match_canonical_id = getattr(match_info, 'canonical_league_id', None)
+                    state = league_state_map.get(match_canonical_id, LeagueState.ACTIVE)
+                    target = route_pick(state)
                     
-                    query = text("""
-                        INSERT INTO value_picks (
-                            match_id, home_team, away_team, competition, match_date,
-                            goal_line, bet_type, 
-                            xg_home, xg_away, xg_total,
-                            opening_odds, model_probability, market_probability,
-                            edge, stake,
-                            model_probability_raw, model_probability_calibrated,
-                            edge_raw, edge_calibrated,
-                            ev_raw, ev_calibrated,
-                            calibration_method,
-                            competition_type, team_type, context_penalty
-                        ) VALUES (
-                            :match_id, :home_team, :away_team, :competition, :match_date,
-                            :goal_line, :bet_type,
-                            :xg_home, :xg_away, :xg_total,
-                            :opening_odds, :model_probability, :market_probability,
-                            :edge, :stake,
-                            :model_probability_raw, :model_probability_calibrated,
-                            :edge_raw, :edge_calibrated,
-                            :ev_raw, :ev_calibrated,
-                            :calibration_method,
-                            :competition_type, :team_type, :context_penalty
+                    if target is None:
+                        # DISABLED → skip
+                        skipped_disabled += 1
+                        print(f"⛔ {bet['match']} - liga disabled, skip")
+                        continue
+                    
+                    if state == LeagueState.WATCHLIST:
+                        print(f"⚠️  {bet['match']} - liga en watchlist")
+                    
+                    if target == "sandbox_picks":
+                        match_date = match_info.kickoff_time.replace(tzinfo=None) if match_info.kickoff_time.tzinfo else match_info.kickoff_time
+                        sandbox_pick = SandboxPickData(
+                            match_id=match_info.match_id,
+                            league_id=match_info.league_id,
+                            home_team=match_info.home_team,
+                            away_team=match_info.away_team,
+                            match_date=match_date,
+                            goal_line=bet['goal_line'],
+                            bet_type=bet['bet_type'].lower(),
+                            model_probability=bet['model_prob'],
+                            market_odds=bet.get('odds'),
+                            edge=bet.get('edge'),
+                            pipeline_version='D-1.0',
                         )
-                        ON CONFLICT (match_id, goal_line, bet_type) 
-                        DO UPDATE SET
-                            xg_home = EXCLUDED.xg_home,
-                            xg_away = EXCLUDED.xg_away,
-                            xg_total = EXCLUDED.xg_total,
-                            opening_odds = EXCLUDED.opening_odds,
-                            model_probability = EXCLUDED.model_probability,
-                            market_probability = EXCLUDED.market_probability,
-                            edge = EXCLUDED.edge,
-                            stake = EXCLUDED.stake,
-                            model_probability_raw = EXCLUDED.model_probability_raw,
-                            model_probability_calibrated = EXCLUDED.model_probability_calibrated,
-                            edge_raw = EXCLUDED.edge_raw,
-                            edge_calibrated = EXCLUDED.edge_calibrated,
-                            ev_raw = EXCLUDED.ev_raw,
-                            ev_calibrated = EXCLUDED.ev_calibrated,
-                            calibration_method = EXCLUDED.calibration_method,
-                            competition_type = EXCLUDED.competition_type,
-                            team_type = EXCLUDED.team_type,
-                            context_penalty = EXCLUDED.context_penalty,
-                            updated_at = CURRENT_TIMESTAMP
-                    """)
-                    
-                    await session.execute(query, {
-                        'match_id': str(match_info.match_id),
-                        'home_team': match_info.home_team,
-                        'away_team': match_info.away_team,
-                        'competition': match_info.competition,
-                        'match_date': match_info.kickoff_time.replace(tzinfo=None) if match_info.kickoff_time.tzinfo else match_info.kickoff_time,
-                        'goal_line': bet['goal_line'],
-                        'bet_type': bet['bet_type'].lower(),
-                        'xg_home': bet['xg_home'],
-                        'xg_away': bet['xg_away'],
-                        'xg_total': xg_total,
-                        'opening_odds': bet['odds'],
-                        'model_probability': bet['model_prob'],
-                        'market_probability': bet['market_prob'],
-                        'edge': bet['edge'],
-                        'stake': bet['stake'],
-                        'model_probability_raw': bet.get('model_prob_raw', bet['model_prob']),
-                        'model_probability_calibrated': bet.get('model_prob_calibrated'),
-                        'edge_raw': bet.get('edge_raw', bet['edge']),
-                        'edge_calibrated': bet['edge'],
-                        'ev_raw': bet.get('ev_raw', bet['expected_value']),
-                        'ev_calibrated': bet['expected_value'],
-                        'calibration_method': bet.get('calibration_method', 'raw'),
-                        'competition_type': bet.get('competition_type', 'league'),
-                        'team_type': bet.get('team_type', 'club'),
-                        'context_penalty': bet.get('context_penalty', 1.0),
-                    })
-                    
-                    print(f"✓ {bet['match']} - GL{bet['goal_line']} {bet['bet_type']} guardado")
+                        await sandbox_repo.save_sandbox_pick(sandbox_pick)
+                        sandbox_count += 1
+                        print(f"🧪 {bet['match']} - GL{bet['goal_line']} {bet['bet_type']} guardado en sandbox")
+                    else:
+                        xg_total = bet['xg_home'] + bet['xg_away']
+                        
+                        query = text("""
+                            INSERT INTO value_picks (
+                                match_id, home_team, away_team, competition, match_date,
+                                goal_line, bet_type, 
+                                xg_home, xg_away, xg_total,
+                                opening_odds, model_probability, market_probability,
+                                edge, stake,
+                                model_probability_raw, model_probability_calibrated,
+                                edge_raw, edge_calibrated,
+                                ev_raw, ev_calibrated,
+                                calibration_method,
+                                competition_type, team_type, context_penalty,
+                                system_version
+                            ) VALUES (
+                                :match_id, :home_team, :away_team, :competition, :match_date,
+                                :goal_line, :bet_type,
+                                :xg_home, :xg_away, :xg_total,
+                                :opening_odds, :model_probability, :market_probability,
+                                :edge, :stake,
+                                :model_probability_raw, :model_probability_calibrated,
+                                :edge_raw, :edge_calibrated,
+                                :ev_raw, :ev_calibrated,
+                                :calibration_method,
+                                :competition_type, :team_type, :context_penalty,
+                                :system_version
+                            )
+                            ON CONFLICT (match_id, goal_line, bet_type) 
+                            DO UPDATE SET
+                                xg_home = EXCLUDED.xg_home,
+                                xg_away = EXCLUDED.xg_away,
+                                xg_total = EXCLUDED.xg_total,
+                                opening_odds = EXCLUDED.opening_odds,
+                                model_probability = EXCLUDED.model_probability,
+                                market_probability = EXCLUDED.market_probability,
+                                edge = EXCLUDED.edge,
+                                stake = EXCLUDED.stake,
+                                model_probability_raw = EXCLUDED.model_probability_raw,
+                                model_probability_calibrated = EXCLUDED.model_probability_calibrated,
+                                edge_raw = EXCLUDED.edge_raw,
+                                edge_calibrated = EXCLUDED.edge_calibrated,
+                                ev_raw = EXCLUDED.ev_raw,
+                                ev_calibrated = EXCLUDED.ev_calibrated,
+                                calibration_method = EXCLUDED.calibration_method,
+                                competition_type = EXCLUDED.competition_type,
+                                team_type = EXCLUDED.team_type,
+                                context_penalty = EXCLUDED.context_penalty,
+                                system_version = EXCLUDED.system_version,
+                                updated_at = CURRENT_TIMESTAMP
+                        """)
+                        
+                        await session.execute(query, {
+                            'match_id': str(match_info.match_id),
+                            'home_team': match_info.home_team,
+                            'away_team': match_info.away_team,
+                            'competition': match_info.competition,
+                            'match_date': match_info.kickoff_time.replace(tzinfo=None) if match_info.kickoff_time.tzinfo else match_info.kickoff_time,
+                            'goal_line': bet['goal_line'],
+                            'bet_type': bet['bet_type'].lower(),
+                            'xg_home': bet['xg_home'],
+                            'xg_away': bet['xg_away'],
+                            'xg_total': xg_total,
+                            'opening_odds': bet['odds'],
+                            'model_probability': bet['model_prob'],
+                            'market_probability': bet['market_prob'],
+                            'edge': bet['edge'],
+                            'stake': bet['stake'],
+                            'model_probability_raw': bet.get('model_prob_raw', bet['model_prob']),
+                            'model_probability_calibrated': bet.get('model_prob_calibrated'),
+                            'edge_raw': bet.get('edge_raw', bet['edge']),
+                            'edge_calibrated': bet['edge'],
+                            'ev_raw': bet.get('ev_raw', bet['expected_value']),
+                            'ev_calibrated': bet['expected_value'],
+                            'calibration_method': bet.get('calibration_method', 'raw'),
+                            'competition_type': bet.get('competition_type', 'league'),
+                            'team_type': bet.get('team_type', 'club'),
+                            'context_penalty': bet.get('context_penalty', 1.0),
+                            'system_version': 'D-1.0',
+                        })
+                        production_count += 1
+                        print(f"✓ {bet['match']} - GL{bet['goal_line']} {bet['bet_type']} guardado")
                 
                 await session.commit()
             
-            print(f"\n✓ {len(value_bets)} picks guardados")
+            print(f"\n✓ {production_count} picks de producción guardados")
+            if sandbox_count > 0:
+                print(f"🧪 {sandbox_count} picks sandbox guardados en sandbox_picks")
+            if skipped_disabled > 0:
+                print(f"⛔ {skipped_disabled} picks omitidos (ligas disabled)")
         
         # Guardar picks rechazados para analisis
         if rejected_picks:

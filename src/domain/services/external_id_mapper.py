@@ -208,23 +208,48 @@ class ExternalIdMapper:
         source: DataSource,
         external_id: str,
         team_name: str,
-        season: int
+        season: int,
+        country: str = "Unknown",
     ) -> UUID:
         """
         Obtener o crear mapping de equipo.
         
-        Si el mapping existe, retorna el internal_team_id.
-        Si no existe, genera nuevo UUID y crea el mapping.
+        Tries TeamResolutionService first (canonical model).
+        Falls back to legacy repository if canonical tables don't exist.
         
         Args:
             source: Fuente de datos
             external_id: ID externo del equipo
             team_name: Nombre del equipo (se normalizará automáticamente)
             season: Temporada
+            country: País del equipo (used by canonical resolution)
         
         Returns:
-            internal_team_id (UUID)
+            internal_team_id (UUID) — canonical_team.id when available
         """
+        # Try canonical resolution first
+        try:
+            from src.infrastructure.database.canonical_team_repository import (
+                CanonicalTeamRepositoryImpl,
+            )
+            from src.domain.services.team_resolution_service import (
+                TeamResolutionService,
+            )
+
+            team_repo = CanonicalTeamRepositoryImpl(self.repository.db)
+            team_svc = TeamResolutionService(team_repo)
+            canonical_team = await team_svc.resolve(
+                source=source.value,
+                external_id=external_id,
+                season=season,
+                provider_name=team_name,
+                country=country,
+            )
+            return canonical_team.id
+        except Exception:
+            # Canonical tables may not exist yet — fall back to legacy
+            pass
+
         return await self.repository.get_or_create_team_mapping(
             source=source.value,
             external_id=external_id,

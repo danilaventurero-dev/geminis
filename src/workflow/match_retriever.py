@@ -6,7 +6,7 @@ Works with Chile timezone - converts "today in Chile" to UTC range for DB querie
 """
 
 import logging
-from typing import List
+from typing import List, Optional
 from datetime import date, datetime
 from uuid import UUID
 
@@ -41,16 +41,23 @@ class MatchRetriever:
     Retrieves matches scheduled for specific dates from synced leagues.
     """
     
-    def __init__(self, db_manager: DatabaseManager, synced_competitions: List[str]):
+    def __init__(self, db_manager: DatabaseManager,
+                 synced_competitions: Optional[List[str]] = None,
+                 canonical_league_ids: Optional[List[UUID]] = None):
         """
         Initialize match retriever.
         
         Args:
             db_manager: Database manager instance
-            synced_competitions: List of competition names to include
+            synced_competitions: List of competition names to include (legacy path)
+            canonical_league_ids: List of canonical league UUIDs to include (preferred)
+            
+        When canonical_league_ids is provided, filters by m.canonical_league_id IN (...).
+        Falls back to synced_competitions (league_name) when canonical_league_ids is not provided.
         """
         self.db = db_manager
-        self.synced_competitions = synced_competitions
+        self.synced_competitions = synced_competitions or []
+        self.canonical_league_ids = canonical_league_ids
     
     async def get_todays_matches(self) -> List[MatchInfo]:
         """
@@ -68,6 +75,9 @@ class MatchRetriever:
         Get all matches scheduled for a specific date from synced leagues.
         Interprets target_date as Chile timezone and converts to UTC range for DB query.
         
+        Uses canonical_league_ids when available (preferred), falls back to
+        synced_competitions (league_name) for backward compatibility (R7.5).
+        
         Args:
             target_date: Date to retrieve matches for (in Chile timezone)
         
@@ -79,40 +89,68 @@ class MatchRetriever:
             utc_start, utc_end = get_chile_day_range_utc(target_date)
             
             async with self.db._get_session() as session:
-                # Build query with competition filter
-                competition_placeholders = ', '.join(
-                    f':comp{i}' for i in range(len(self.synced_competitions))
-                )
-                
-                # Query matches within the UTC range - include team_ids
-                # IMPORTANT: Only include matches with API-Football mapping
-                # to avoid duplicates created by other sources (The Odds API)
-                # that have different team_ids without historical data
-                query = text(f"""
-                    SELECT 
-                        m.id,
-                        m.home_team,
-                        m.away_team,
-                        m.league_name as competition,
-                        m.fecha,
-                        m.league_id,
-                        m.home_team_id,
-                        m.away_team_id
-                    FROM matches m
-                    INNER JOIN match_external_mappings mem
-                        ON mem.internal_match_id = m.id
-                        AND mem.source = 'api_football'
-                    WHERE m.status = 'NS'
-                    AND m.fecha >= :utc_start
-                    AND m.fecha <= :utc_end
-                    AND m.league_name IN ({competition_placeholders})
-                    ORDER BY m.fecha
-                """)
-                
-                # Build parameters
                 params = {'utc_start': utc_start, 'utc_end': utc_end}
-                for i, comp in enumerate(self.synced_competitions):
-                    params[f'comp{i}'] = comp
+
+                # Canonical league ID filtering (preferred path)
+                if self.canonical_league_ids:
+                    league_placeholders = ', '.join(
+                        f':cl_id{i}' for i in range(len(self.canonical_league_ids))
+                    )
+                    for i, cl_id in enumerate(self.canonical_league_ids):
+                        params[f'cl_id{i}'] = cl_id
+
+                    query = text(f"""
+                        SELECT 
+                            m.id,
+                            m.home_team,
+                            m.away_team,
+                            m.league_name as competition,
+                            m.fecha,
+                            m.league_id,
+                            m.home_team_id,
+                            m.away_team_id
+                        FROM matches m
+                        INNER JOIN match_external_mappings mem
+                            ON mem.internal_match_id = m.id
+                            AND mem.source = 'api_football'
+                        WHERE m.status = 'NS'
+                        AND m.fecha >= :utc_start
+                        AND m.fecha <= :utc_end
+                        AND m.canonical_league_id IN ({league_placeholders})
+                        ORDER BY m.fecha
+                    """)
+                else:
+                    # Legacy path: filter by league_name
+                    competition_placeholders = ', '.join(
+                        f':comp{i}' for i in range(len(self.synced_competitions))
+                    )
+                    for i, comp in enumerate(self.synced_competitions):
+                        params[f'comp{i}'] = comp
+
+                    # Query matches within the UTC range - include team_ids
+                    # IMPORTANT: Only include matches with API-Football mapping
+                    # to avoid duplicates created by other sources (The Odds API)
+                    # that have different team_ids without historical data
+                    query = text(f"""
+                        SELECT 
+                            m.id,
+                            m.home_team,
+                            m.away_team,
+                            m.league_name as competition,
+                            m.fecha,
+                            m.league_id,
+                            m.home_team_id,
+                            m.away_team_id
+                        FROM matches m
+                        INNER JOIN match_external_mappings mem
+                            ON mem.internal_match_id = m.id
+                            AND mem.source = 'api_football'
+                        WHERE m.status = 'NS'
+                        AND m.fecha >= :utc_start
+                        AND m.fecha <= :utc_end
+                        AND m.league_name IN ({competition_placeholders})
+                        ORDER BY m.fecha
+                    """)
                 
                 result = await session.execute(query, params)
                 rows = result.fetchall()

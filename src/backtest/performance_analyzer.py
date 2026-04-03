@@ -98,7 +98,13 @@ class PerformanceAnalyzer:
     def analyze_by_league(
         self, picks: List[WalkForwardPick], stake: float = 5000.0
     ) -> List[SegmentMetrics]:
-        """Métricas agrupadas por liga."""
+        """Métricas agrupadas por liga.
+
+        TODO: Group by canonical_league_id / slug instead of league_name
+        once WalkForwardPick includes canonical_league_id. Currently
+        league_name is the only available identifier on the pick dataclass.
+        See: canonical-league-identity spec, task 13.3.
+        """
         groups: Dict[str, List[WalkForwardPick]] = {}
         for p in picks:
             groups.setdefault(p.league_name, []).append(p)
@@ -134,6 +140,9 @@ class PerformanceAnalyzer:
 
         Muestra TODAS las combinaciones.
         Marca como "muestra insuficiente" si picks < min_sample_size.
+
+        TODO: Use canonical_league_id / slug for grouping key instead of
+        league_name once WalkForwardPick includes it. See task 13.3.
         """
         groups: Dict[str, List[WalkForwardPick]] = {}
         for p in picks:

@@ -469,6 +469,89 @@ async def view_performance():
                 print("  Tabla rejected_picks no existe aun\n")
 
             # ============================================================
+            # 9C. PERFORMANCE POR VERSION DEL SISTEMA
+            # ============================================================
+            print(f"{'='*80}")
+            print("9C. PERFORMANCE POR VERSION DEL SISTEMA")
+            print(f"{'='*80}\n")
+
+            # Check if column exists
+            ver_check = await session.execute(text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name='value_picks' AND column_name='system_version'"
+            ))
+            if ver_check.fetchone():
+                # ACUMULADO por version
+                print("--- Acumulado por version ---\n")
+                r_acc = await session.execute(text("""
+                    SELECT
+                        COALESCE(system_version, 'legacy') as version,
+                        COUNT(*) as picks,
+                        SUM(CASE WHEN result='won' THEN 1 ELSE 0 END) as won,
+                        SUM(CASE WHEN result='lost' THEN 1 ELSE 0 END) as lost,
+                        ROUND(100.0 * SUM(CASE WHEN result='won' THEN 1 ELSE 0 END) /
+                            NULLIF(SUM(CASE WHEN result IN ('won','lost') THEN 1 ELSE 0 END), 0), 1) as hit_rate,
+                        SUM(COALESCE(profit_loss, 0)) as profit,
+                        ROUND(100.0 * SUM(COALESCE(profit_loss, 0)) / NULLIF(SUM(stake), 0), 2) as roi,
+                        ROUND(AVG(opening_odds)::numeric, 2) as avg_odds,
+                        ROUND(AVG(CASE WHEN result IN ('won','lost') THEN edge END) * 100, 1) as avg_edge,
+                        MIN(match_date)::date as first_pick,
+                        MAX(match_date)::date as last_pick,
+                        COUNT(CASE WHEN result IS NULL THEN 1 END) as pending
+                    FROM value_picks
+                    GROUP BY 1
+                    ORDER BY first_pick
+                """))
+                acc_rows = r_acc.fetchall()
+                if acc_rows:
+                    for row in acc_rows:
+                        ver, picks, won, lost, hr, profit, roi, avg_odds, avg_edge, first, last, pend = row
+                        resolved = won + lost
+                        pend_str = f" (+{pend} pendientes)" if pend else ""
+                        print(f"  {ver}:{pend_str}")
+                        print(f"    Periodo: {first} a {last}")
+                        print(f"    Picks: {resolved} resueltos | W:{won} L:{lost} | HR: {hr or 0}%")
+                        print(f"    Profit: {profit:+,.0f} CLP | ROI: {roi or 0}%")
+                        print(f"    Odds avg: {avg_odds or 0} | Edge avg: {avg_edge or 0}%")
+                        print()
+
+                # SEMANAL por version
+                print("--- Desglose semanal ---\n")
+                r = await session.execute(text("""
+                    SELECT
+                        EXTRACT(ISOYEAR FROM match_date)::int as iso_year,
+                        EXTRACT(WEEK FROM match_date)::int as iso_week,
+                        COALESCE(system_version, 'legacy') as version,
+                        COUNT(*) as picks,
+                        SUM(CASE WHEN result='won' THEN 1 ELSE 0 END) as won,
+                        SUM(CASE WHEN result='lost' THEN 1 ELSE 0 END) as lost,
+                        SUM(CASE WHEN result='void' THEN 1 ELSE 0 END) as void,
+                        ROUND(100.0 * SUM(CASE WHEN result='won' THEN 1 ELSE 0 END) /
+                            NULLIF(SUM(CASE WHEN result IN ('won','lost') THEN 1 ELSE 0 END), 0), 1) as hit_rate,
+                        SUM(COALESCE(profit_loss, 0)) as profit,
+                        ROUND(100.0 * SUM(COALESCE(profit_loss, 0)) / NULLIF(SUM(stake), 0), 2) as roi,
+                        ROUND(AVG(opening_odds)::numeric, 2) as avg_odds,
+                        ROUND(AVG(CASE WHEN result IN ('won','lost') THEN edge END) * 100, 1) as avg_edge,
+                        COUNT(CASE WHEN result IS NULL THEN 1 END) as pending
+                    FROM value_picks
+                    GROUP BY 1, 2, 3
+                    ORDER BY 1, 2, 3
+                """))
+                rows = r.fetchall()
+                if not rows:
+                    print("  No hay datos\n")
+                else:
+                    print(f"  {'Semana':<12} {'Version':<12} {'Picks':>6} {'W':>4} {'L':>4} {'HR%':>6} {'Profit':>12} {'ROI%':>7} {'AvgOdds':>8} {'AvgEdge':>8} {'Pend':>5}")
+                    print(f"  {'-'*90}")
+                    for row in rows:
+                        yr, wk, ver, picks, won, lost, void, hr, profit, roi, avg_odds, avg_edge, pend = row
+                        pend_str = f"{pend}" if pend else ""
+                        print(f"  {yr}-W{wk:02d}     {ver:<12} {picks:>6} {won:>4} {lost:>4} {hr or 0:>5.1f}% {profit:>+11,.0f} {roi or 0:>6.1f}% {avg_odds or 0:>7.2f} {avg_edge or 0:>7.1f}% {pend_str:>5}")
+                    print()
+            else:
+                print("  Columna system_version no existe aun\n")
+
+            # ============================================================
             # 10. ULTIMOS 10 PICKS
             # ============================================================
             print(f"{'='*80}")

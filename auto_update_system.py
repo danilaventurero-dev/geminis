@@ -779,6 +779,34 @@ async def sync_and_update():
     # Resumen final
     total_matches_updated = total_updated_api_football
     
+    # PASO 6: EVALUACIÓN AUTOMÁTICA DE SALUD DE LIGAS
+    print(f"{'='*80}")
+    print("PASO 6: EVALUACIÓN DE SALUD DE LIGAS")
+    print(f"{'='*80}\n")
+    
+    try:
+        from src.infrastructure.database.league_health_repository import LeagueHealthRepositoryImpl
+        from src.application.league_lifecycle.evaluate_leagues_use_case import EvaluateLeaguesUseCase
+        
+        db_eval = DatabaseManager(db_config)
+        await db_eval.initialize()
+        
+        health_repo = LeagueHealthRepositoryImpl(db_eval)
+        evaluator = EvaluateLeaguesUseCase(health_repo, db_eval)
+        transitions = await evaluator.execute("scheduled")
+        
+        if transitions:
+            print(f"  {len(transitions)} transición(es) de estado:\n")
+            for t in transitions:
+                print(f"    {t.display_name}: {t.old_state.value} → {t.new_state.value}")
+                print(f"      {t.reason}\n")
+        else:
+            print("  ✅ Todas las ligas mantienen su estado actual\n")
+        
+        await db_eval.close()
+    except Exception as e:
+        print(f"  ⚠️  Error en evaluación de ligas: {e}\n")
+    
     print(f"{'='*80}")
     print("RESUMEN DE ACTUALIZACIÓN AUTOMÁTICA")
     print(f"{'='*80}")

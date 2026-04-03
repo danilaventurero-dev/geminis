@@ -14,9 +14,12 @@ Si season < año actual, es cruzada (europea).
 """
 
 from datetime import datetime
+from typing import Optional
 
 
-# Ligas conocidas como calendario (ene-dic) por external_id de API-Football
+# DEPRECATED: Use season_type from CanonicalLeague instead.
+# Kept for backward compatibility when league_external_id is passed
+# without an explicit season_type.
 CALENDAR_LEAGUES = {
     71,    # Brasileirao
     128,   # Liga Profesional Argentina
@@ -28,26 +31,39 @@ CALENDAR_LEAGUES = {
 }
 
 
-def get_season_start_date(season: int, league_external_id: int = 0) -> datetime:
+def get_season_start_date(
+    season: int,
+    league_external_id: int = 0,
+    season_type: Optional[str] = None,
+) -> datetime:
     """
     Calcula la fecha de inicio de temporada.
 
-    Para ligas europeas/internacionales (temporada cruzada jul-jun):
-        season_start = julio del año season
-    Para ligas sudamericanas (temporada calendario ene-dic):
-        season_start = enero del año season
-        (API-Football puede tener season=2026 pero la temporada real
-         empezó hace poco, así que usamos season-1 para incluir
-         la temporada anterior completa como referencia)
+    Para ligas de tipo 'calendar' (temporada ene-dic):
+        season_start = enero 1 del año season-1
+    Para ligas de tipo 'cross_year' (temporada jul-jun):
+        season_start = julio 1 del año season
+
+    Resolución de tipo de temporada:
+    1. Si se provee ``season_type`` ('calendar' o 'cross_year'), se usa directamente.
+    2. Si no, se usa ``league_external_id`` contra ``CALENDAR_LEAGUES`` (backward compat).
 
     Args:
         season: Año de temporada según API-Football
-        league_external_id: ID externo de la liga (para distinguir tipo)
+        league_external_id: ID externo de la liga (deprecated, usar season_type)
+        season_type: 'calendar' o 'cross_year' desde CanonicalLeague
 
     Returns:
         datetime con la fecha de inicio de temporada (UTC)
     """
-    if league_external_id in CALENDAR_LEAGUES:
+    is_calendar: bool
+    if season_type is not None:
+        is_calendar = season_type == "calendar"
+    else:
+        # Backward compat: fall back to CALENDAR_LEAGUES set
+        is_calendar = league_external_id in CALENDAR_LEAGUES
+
+    if is_calendar:
         # Liga calendario: incluir temporada anterior completa como referencia
         return datetime(season - 1, 1, 1)
     else:
