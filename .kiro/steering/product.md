@@ -1,62 +1,149 @@
 # Product Overview
 
-Sistema de Value Betting para apuestas deportivas de fútbol.
+Value Betting system for football sports betting.
 
 ## Purpose
 
-Sistema automatizado que identifica oportunidades de valor (value bets) en apuestas de fútbol usando modelos predictivos basados en Expected Goals (xG) y análisis estadístico.
+Automated system that identifies value betting opportunities using predictive models based on Expected Goals (xG) and statistical analysis.
 
-**Usuarios:** Apostadores deportivos que buscan ventaja matemática sobre las casas de apuestas.
+The system does not aim to predict exact outcomes, but to detect situations where the model probability exceeds the implied probability of the market (positive expected value).
 
-## Key Features
+---
 
-1. **Sincronización Automática de Datos**
-   - Integración con API-Football y The Odds API
-   - Actualización automática de resultados
-   - Sincronización de calendarios de ligas
+## Core Pipeline (Critical Contract)
 
-2. **Modelo Predictivo xG**
-   - Cálculo de Expected Goals por equipo
-   - Simulación de partidos con distribución de Poisson
-   - Ajuste por forma reciente y contexto de liga
+The system follows a strict and ordered pipeline:
 
-3. **Detección de Value Bets**
-   - Análisis de múltiples líneas de gol (0.5 a 6.5)
-   - Cálculo de edge sobre el mercado
-   - Selección inteligente del mejor pick por partido
+1. Data ingestion
+2. xG estimation
+3. Probability simulation (Poisson)
+4. Calibration
+5. Market comparison
+6. Pick selection
+7. Persistence & reporting
 
-4. **Sistema de Backtest**
-   - Validación histórica del modelo
-   - Métricas de performance (ROI, Sharpe, CLV)
-   - Configuraciones predefinidas (conservative, aggressive)
+### Rules
 
-5. **CLI Unificado**
-   - Punto de entrada único (`cli.py`)
-   - Comandos: sync, predict, performance, backtest
-   - Ayuda integrada y configuración flexible
+- Each stage has a single responsibility.
+- Responsibilities must not be mixed across stages.
+- Calibration must never be skipped or implicitly embedded.
+- Pick selection must always use calibrated probabilities.
+- Any change must explicitly declare which stage it affects.
+
+Breaking this pipeline is considered a critical design error.
+
+---
 
 ## Target Users
 
-- **Apostadores profesionales:** Buscan ventaja matemática sostenible
-- **Analistas deportivos:** Validan modelos predictivos
-- **Desarrolladores:** Contribuyen al sistema open-source
+- System operator who runs synchronization, generates picks, and evaluates performance.
+- Technical analyst who reviews, validates, or improves the model and pipeline.
 
-## Workflow Diario
+---
+
+## Key Features
+
+1. **Automated Data Synchronization**
+   - Integration with football APIs
+   - Fixtures, results, and odds updates
+
+2. **xG Predictive Model**
+   - Expected Goals calculation per team
+   - Match simulation using Poisson distribution
+
+3. **Calibration Layer**
+   - Probability adjustment (e.g. Platt scaling)
+   - Validation using metrics such as Brier Score
+   - Correction of model probability inflation
+
+4. **Value Bet Detection**
+   - Multiple goal line analysis
+   - Edge and expected value calculation
+   - Best pick selection per match based on defined rules
+
+5. **Backtesting System**
+   - Historical validation of the model
+   - Performance metrics (ROI, hit rate, etc.)
+   - Comparison between model versions
+
+6. **Unified CLI**
+   - Single entry point (`cli.py`)
+   - Commands: sync, predict, performance, backtest
+
+---
+
+## Product Principles
+
+- Explainability over unnecessary complexity  
+- Reproducibility over ad-hoc decisions  
+- Measurable improvement over intuition  
+- Versioned evolution over silent behavioral drift  
+- Controlled risk over uncontrolled pick volume  
+
+---
+
+## System Risks
+
+The system is sensitive to:
+
+- Small sample sizes
+- Inflated probabilities without calibration
+- False edge due to incorrect market interpretation
+- Incomplete or outdated odds data
+- Overfitting to historical data
+- Hidden coupling between pipeline stages
+
+### Risk Handling Rules
+
+- Never trust probabilities without calibration review
+- Always consider sample size before validating changes
+- Edge must not be interpreted in isolation
+- Data quality issues must be explicitly acknowledged
+
+---
+
+## Change Discipline
+
+Any change affecting:
+
+- probability generation  
+- calibration  
+- edge / expected value  
+- pick selection  
+
+must define:
+
+1. What is changing
+2. Why the change is necessary
+3. Expected impact on outputs
+4. How the change will be validated
+5. Whether model versioning is required
+6. Rollback strategy if performance degrades
+
+Silent behavioral changes are not allowed.
+
+---
+
+## Non-Goals
+
+This system does not aim to:
+
+- be a live betting platform  
+- replace statistical validation with intuition  
+- maximize pick volume without quality control  
+- operate as a black-box system  
+- introduce untracked or undocumented changes  
+
+---
+
+## Daily Workflow
 
 ```bash
-# 1. Actualizar resultados de ayer
+# 1. Update results
 py cli.py sync --update-results
 
-# 2. Generar picks de hoy
+# 2. Generate picks
 py cli.py predict --high-confidence
 
-# 3. Ver performance
+# 3. Evaluate performance
 py cli.py performance
-```
-
-## Technical Approach
-
-- **Arquitectura Hexagonal:** Separación clara de responsabilidades
-- **Modelo xG:** Basado en estadísticas históricas y forma reciente
-- **Gestión de Riesgo:** Stake fijo de 5,000 CLP, filtros de calidad
-- **Validación:** Backtest con 500+ picks históricos

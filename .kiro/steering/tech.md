@@ -8,17 +8,17 @@
 
 ## Languages & Frameworks
 
-- **Python 3.9+:** Lenguaje principal
-- **AsyncIO:** Programación asíncrona
-- **SQLAlchemy:** ORM para PostgreSQL
-- **Structlog:** Logging estructurado
+- **Python 3.9+:** Main language
+- **AsyncIO:** Asynchronous execution model
+- **SQLAlchemy:** ORM for PostgreSQL
+- **Structlog:** Structured logging
 
 ## Key Libraries
 
 - **Database:** SQLAlchemy, asyncpg, psycopg2
-- **HTTP:** aiohttp (cliente API asíncrono)
+- **HTTP:** aiohttp (async API client)
 - **Data:** pandas, numpy
-- **Math:** scipy (distribuciones estadísticas)
+- **Math:** scipy (statistical distributions)
 - **Testing:** pytest, hypothesis
 - **Environment:** python-dotenv
 
@@ -29,103 +29,145 @@
 - Database: PostgreSQL 14+
 - Python: 3.9+
 
-## Common Commands
+## Execution Model (Critical)
 
-### Setup
-```bash
-# Instalar dependencias
-pip install -r requirements.txt
+The system operates as:
 
-# Configurar variables de entorno
-cp .env.example .env
-# Editar .env con tus credenciales
-```
+- CLI-driven batch system
+- Asynchronous IO for external calls (APIs, DB)
+- Deterministic execution for model calculations
+- Reproducible runs (same inputs → same outputs)
 
-### Run (Nuevo CLI Unificado)
-```bash
-# Generar picks del día
-py cli.py predict --high-confidence
+### Rules
 
-# Actualizar resultados
-py cli.py sync --update-results
-
-# Ver performance
-py cli.py performance
-
-# Ejecutar backtest
-py cli.py backtest --config conservative
-```
-
-### Run (Scripts Legacy - Siguen funcionando)
-```bash
-# Generar picks
-py workflow_con_odds_automaticas.py --high-confidence
-
-# Actualizar resultados
-py auto_update_system.py
-
-# Ver performance
-py view_performance.py
-```
-
-### Test
-```bash
-# Ejecutar tests
-pytest
-
-# Con coverage
-pytest --cov=src
-
-# Tests específicos
-pytest tests/test_xg_calculator.py
-```
-
-### Database
-```bash
-# Conectar a PostgreSQL
-psql -h localhost -U postgres -d sports_betting
-
-# Backup
-pg_dump -h localhost -U postgres sports_betting > backup.sql
-
-# Restore
-psql -h localhost -U postgres sports_betting < backup.sql
-```
+- IO operations must be async
+- CPU-heavy calculations must not block the event loop
+- Side effects must be explicit and controlled
+- Execution must be traceable through logs
 
 ## Architecture Patterns
 
-- **Hexagonal Architecture:** Separación de capas (Domain, Application, Infrastructure, Presentation)
-- **Repository Pattern:** Abstracción de acceso a datos
-- **Service Layer Pattern:** Encapsulación de lógica de negocio
-- **Command Pattern:** CLIs como comandos ejecutables
+- **Hexagonal Architecture:** Layer separation (Domain, Application, Infrastructure, Presentation)
+- **Repository Pattern:** Data access abstraction
+- **Service Layer Pattern:** Business logic encapsulation
+- **Command Pattern:** CLI commands
+
+## Core Pipeline Mapping
+
+Pipeline stages must map to implementation layers:
+
+| Stage                  | Implementation |
+|------------------------|---------------|
+| Data ingestion         | infrastructure/api |
+| Data persistence       | infrastructure/database |
+| xG calculation         | domain/services |
+| Poisson model          | domain/services |
+| Calibration            | domain/services |
+| Edge calculation       | domain/services |
+| Pick selection         | domain/services |
+| Orchestration          | application |
+| Execution (CLI)        | presentation |
+
+### Rules
+
+- Statistical logic is restricted to Domain
+- Application orchestrates only
+- Infrastructure provides data, not decisions
+- CLI must remain thin
+
+## Technical Rules (Critical)
+
+- Domain must not depend on SQLAlchemy or external APIs
+- Infrastructure must not implement business logic
+- Application must not implement statistical calculations
+- Async must be used for all IO-bound operations
+- Avoid mixing sync and async code paths
+- Model calculations must remain deterministic
+- Logging must be structured and consistent
 
 ## Pipeline de Produccion (FROZEN)
 
-### Version: Pipeline D — Calibracion + Contexto (Filtro)
-Validado con backtest comparativo sobre 65 picks resueltos.
+### Version: Pipeline D — Calibration + Context (Filter)
 
-**Flujo:**
-```
-Poisson -> p_raw -> Calibracion (over_global) -> p_cal -> Edge -> Filtro contextual -> Pick
-```
+Validated with backtest over 65 resolved picks.
 
-**Reglas FROZEN (no modificar sin backtest comparativo):**
-- LambdaConfig V2.0.0 — sin cambios
-- Dixon-Coles deshabilitado (rho=0.0)
-- Calibracion: solo `over_global` activo (min_samples_specific=50, min_samples_global=30)
-- Under: usa raw (under_global N=20 < 30)
-- Contexto: actua SOLO como filtro de decision, NO modifica probabilidades
-- confidence_penalty = 1.0 siempre (sin penalty multiplicativo)
-- Thresholds por contexto: league=0.08, cup_domestic=0.10, cup_international=0.10, qualifier=0.12, friendly=excluido
-- Sanity checks en calibradores: rechaza si rango colapsado o Brier peor que raw
+**Flow:**
 
-**Resultados backtest (D vs alternativas):**
+    Poisson -> p_raw -> Calibration (over_global) -> p_cal -> Edge -> Context filter -> Pick
+
+### FROZEN Rules (do not modify without backtest)
+
+- LambdaConfig V2.0.0 — no changes
+- Dixon-Coles disabled (rho=0.0)
+- Calibration: only `over_global` active (min_samples_specific=50, min_samples_global=30)
+- Under uses raw (under_global N=20 < 30)
+- Context acts ONLY as decision filter, does NOT modify probabilities
+- confidence_penalty = 1.0 (no multiplicative penalty)
+- Context thresholds:
+  - league = 0.08
+  - cup_domestic = 0.10
+  - cup_international = 0.10
+  - qualifier = 0.12
+  - friendly = excluded
+- Calibration sanity checks:
+  - reject if collapsed range
+  - reject if Brier worse than raw
+
+### Backtest Results (D vs alternatives)
+
 - D: 19 picks, HR 52.6%, ROI +11.11%
-- B (cal sola): 17 picks, HR 47.1%, ROI +4.06%
-- C (cal+penalty): 17 picks, HR 47.1%, ROI -4.82%
+- B (cal only): 17 picks, HR 47.1%, ROI +4.06%
+- C (cal + penalty): 17 picks, HR 47.1%, ROI -4.82%
 - A (raw): 45 picks, HR 44.4%, ROI -5.62%
 
-**Auto-retrain calibradores:**
-- Cada 30 picks resueltos nuevos (via sync --update-results, PASO 5)
-- min_samples: 50 especificos, 30 globales
-- Comando manual: `py scripts/train_calibrators.py --min-samples 50 --min-samples-global 30`
+### Auto-retrain Calibration
+
+- Trigger: every 30 new resolved picks
+- min_samples: 50 specific, 30 global
+
+Manual command:
+
+    py scripts/train_calibrators.py --min-samples 50 --min-samples-global 30
+
+## Common Commands
+
+### Setup
+
+    pip install -r requirements.txt
+    cp .env.example .env
+
+### Run (Unified CLI)
+
+    py cli.py predict --high-confidence
+    py cli.py sync --update-results
+    py cli.py performance
+    py cli.py backtest --config conservative
+
+### Legacy Scripts (still supported)
+
+    py workflow_con_odds_automaticas.py --high-confidence
+    py auto_update_system.py
+    py view_performance.py
+
+### Test
+
+    pytest
+    pytest --cov=src
+    pytest tests/test_xg_calculator.py
+
+### Database
+
+    psql -h localhost -U postgres -d sports_betting
+    pg_dump -h localhost -U postgres sports_betting > backup.sql
+    psql -h localhost -U postgres sports_betting < backup.sql
+
+## Critical Anti-Patterns
+
+Avoid:
+
+- statistical logic outside Domain
+- mixing sync/async execution
+- hidden side effects in pipeline
+- modifying pipeline without versioning
+- embedding business logic in SQL queries
+- bypassing calibration layer
