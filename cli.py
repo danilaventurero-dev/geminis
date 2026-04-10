@@ -24,12 +24,15 @@ Comandos disponibles:
   audit       Auditoría de identidad canónica del sistema
   backtest    Ejecutar backtest histórico del modelo
   leagues     Gestión del ciclo de vida de ligas
+  league      Activación y análisis de nuevas ligas
 
 Ejemplos:
   %(prog)s sync --leagues "Champions League" "La Liga"
   %(prog)s predict --high-confidence
   %(prog)s performance --last-30-days
-  %(prog)s backtest --config conservative
+  %(prog)s league --list-available
+  %(prog)s league --analyze 272 --season 2026
+  %(prog)s league --add 272 --season 2026
         """
     )
     
@@ -84,6 +87,15 @@ Ejemplos:
     leagues_parser.add_argument('--set-state', nargs=2, metavar=('SLUG', 'STATE'), help='Override manual de estado')
     leagues_parser.add_argument('--history', metavar='SLUG', help='Historial de evaluaciones de una liga')
     
+    # Comando: league (activación)
+    league_parser = subparsers.add_parser('league', help='Activación y análisis de nuevas ligas')
+    league_parser.add_argument('--list-available', action='store_true', help='Listar ligas disponibles para mañana')
+    league_parser.add_argument('--list-country', help='Filtrar ligas por país')
+    league_parser.add_argument('--analyze', type=int, metavar='LEAGUE_ID', help='Analizar disponibilidad de pipeline')
+    league_parser.add_argument('--add', type=int, metavar='LEAGUE_ID', help='Agregar/activar nueva liga')
+    league_parser.add_argument('--status', type=int, metavar='LEAGUE_ID', help='Ver estado de liga en DB')
+    league_parser.add_argument('--season', type=int, default=2026, help='Temporada (default: 2026)')
+    
     args = parser.parse_args()
     
     if not args.command:
@@ -109,6 +121,9 @@ Ejemplos:
     elif args.command == 'leagues':
         from src.presentation.cli.leagues_command import LeaguesCommand
         return LeaguesCommand().run(args)
+    elif args.command == 'league':
+        from src.presentation.cli.league_command import LeagueCommand
+        return LeagueCommand().run(args)
     else:
         parser.print_help()
         return 1
