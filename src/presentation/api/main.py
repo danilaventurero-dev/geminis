@@ -157,6 +157,38 @@ class LeagueCalendarResponse(BaseModel):
     jornadas: list
 
 
+class MatchDayMatchResponse(BaseModel):
+    match_id: str
+    league_id: str
+    league_name: str
+    country: str
+    season: int
+    home_team: str
+    away_team: str
+    kickoff_time: str
+    status: str
+    round: Optional[int] = None
+    home_goals: Optional[int] = None
+    away_goals: Optional[int] = None
+    home_team_id: Optional[str] = None
+    away_team_id: Optional[str] = None
+
+
+class MatchDayLeagueResponse(BaseModel):
+    league_id: str
+    league_name: str
+    country: str
+    season: int
+    matches: List[MatchDayMatchResponse]
+
+
+class MatchDayResponse(BaseModel):
+    target_date: str
+    timezone: str
+    total_matches: int
+    leagues: List[MatchDayLeagueResponse]
+
+
 # ============================================================================
 # API Endpoints
 # ============================================================================
@@ -508,7 +540,7 @@ async def activate_league(
             home_goals = fixture["goals"]["home"]
             away_goals = fixture["goals"]["away"]
             from datetime import datetime
-            fecha_utc = datetime.fromisoformat(fixture["fixture"]["date"].replace("Z", "+00:00")).date()
+            fecha_utc = datetime.fromisoformat(fixture["fixture"]["date"].replace("Z", "+00:00"))
             
             async with db_manager._get_session() as session:
                 # Check if match exists
@@ -857,6 +889,119 @@ async def get_league_calendar(league_id: str, season: int = 2026):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/matches/day", response_model=MatchDayResponse)
+async def get_match_day(day: Optional[date] = Query(None, alias="date", description="Date in YYYY-MM-DD format (default: today in Chile)")):
+    """Obtener partidos del día agrupados por liga sincronizada."""
+    if db_manager is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
+    from sqlalchemy import text
+    from src.application.match_day.use_cases import (
+        GetMatchDayUseCase,
+        MatchDayMatch,
+        MatchDayRepositoryPort,
+    )
+    from src.timezone_utils import get_chile_day_range_utc, get_chile_today
+
+    class DatabaseMatchDayRepository(MatchDayRepositoryPort):
+        def __init__(self, manager):
+            self.db = manager
+
+        async def get_matches_for_date(self, target_date):
+            utc_start, utc_end = get_chile_day_range_utc(target_date)
+
+            async with self.db._get_session() as session:
+                result = await session.execute(text("""
+                    SELECT
+                        m.id,
+                        m.league_id,
+                        l.name,
+                        l.country,
+                        l.season,
+                        m.home_team,
+                        m.away_team,
+                        m.fecha,
+                        m.status,
+                        m.round,
+                        m.home_goals,
+                        m.away_goals,
+                        m.home_team_id,
+                        m.away_team_id
+                    FROM matches m
+                    JOIN leagues l ON l.id = m.league_id
+                    WHERE m.fecha >= :utc_start
+                      AND m.fecha <= :utc_end
+                      AND EXISTS (
+                          SELECT 1
+                          FROM matches ms
+                          WHERE ms.league_id = l.id
+                            AND ms.round IS NOT NULL
+                            AND ms.round > 0
+                      )
+                    ORDER BY m.fecha ASC, l.name ASC
+                """), {"utc_start": utc_start, "utc_end": utc_end})
+
+                rows = result.fetchall()
+                matches = []
+                for row in rows:
+                    matches.append(MatchDayMatch(
+                        match_id=row[0],
+                        league_id=row[1],
+                        league_name=row[2],
+                        country=row[3],
+                        season=row[4],
+                        home_team=row[5],
+                        away_team=row[6],
+                        kickoff_time=row[7],
+                        status=row[8],
+                        round=row[9],
+                        home_goals=row[10],
+                        away_goals=row[11],
+                        home_team_id=row[12],
+                        away_team_id=row[13],
+                    ))
+                return matches
+
+    target_date = day or get_chile_today()
+
+    use_case = GetMatchDayUseCase(DatabaseMatchDayRepository(db_manager))
+    schedule = await use_case.execute(target_date)
+
+    return MatchDayResponse(
+        target_date=schedule.target_date.isoformat(),
+        timezone=schedule.timezone,
+        total_matches=schedule.total_matches,
+        leagues=[
+            MatchDayLeagueResponse(
+                league_id=str(group.league_id),
+                league_name=group.league_name,
+                country=group.country,
+                season=group.season,
+                matches=[
+                    MatchDayMatchResponse(
+                        match_id=str(match.match_id),
+                        league_id=str(match.league_id),
+                        league_name=match.league_name,
+                        country=match.country,
+                        season=match.season,
+                        home_team=match.home_team,
+                        away_team=match.away_team,
+                        kickoff_time=match.kickoff_time.isoformat(),
+                        status=match.status,
+                        round=match.round,
+                        home_goals=match.home_goals,
+                        away_goals=match.away_goals,
+                        home_team_id=str(match.home_team_id) if match.home_team_id else None,
+                        away_team_id=str(match.away_team_id) if match.away_team_id else None,
+                    )
+                    for match in group.matches
+                ],
+            )
+            for group in schedule.leagues
+        ],
+    )
 
 
 @app.get("/health")

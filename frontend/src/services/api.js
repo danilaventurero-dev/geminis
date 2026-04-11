@@ -73,6 +73,11 @@ export const leagueApi = {
     return request(`/leagues/${leagueId}/calendar?season=${season}`)
   },
 
+  async getMatchDay(date = null) {
+    const params = date ? `?date=${encodeURIComponent(date)}` : ''
+    return request(`/matches/day${params}`)
+  },
+
   async checkHealth() {
     try {
       return await request('/health')

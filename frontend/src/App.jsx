@@ -6,7 +6,8 @@ import {
   useActivateLeague, 
   useHealthCheck,
   useAllLeaguesStatus,
-  useLeagueCalendar
+  useLeagueCalendar,
+  useMatchDay
 } from './hooks/useLeagueApi'
 import { LeagueList } from './components/LeagueList'
 import { LeagueDetail } from './components/LeagueDetail'
@@ -14,16 +15,28 @@ import { LeagueStatus } from './components/LeagueStatus'
 import { LeagueFilters } from './components/LeagueFilters'
 import { Pagination } from './components/Pagination'
 import { MatchCalendar } from './components/MatchCalendar'
+import { MatchDayView, shiftDate } from './components/MatchDayView'
 import { LoadingSpinner } from './components/LoadingSpinner'
 import './styles/App.css'
 
 const ITEMS_PER_PAGE = 20
+const CHILE_TIME_ZONE = 'America/Santiago'
+
+function getChileTodayISO() {
+  return new Intl.DateTimeFormat('en-CA', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    timeZone: CHILE_TIME_ZONE,
+  }).format(new Date())
+}
 
 function App() {
   const [activeTab, setActiveTab] = useState('available')
   const [selectedLeague, setSelectedLeague] = useState(null)
   const [selectedExternalId, setSelectedExternalId] = useState(null)
   const [selectedSeason, setSelectedSeason] = useState(2026)
+  const [selectedMatchDayDate, setSelectedMatchDayDate] = useState(() => getChileTodayISO())
   const [toasts, setToasts] = useState([])
   const [currentPage, setCurrentPage] = useState(1)
   const [showCalendar, setShowCalendar] = useState(false)
@@ -40,6 +53,8 @@ function App() {
   const { result: activationResult, loading: activating, activate } = useActivateLeague()
   const { calendar, loading: loadingCalendar, error: errorCalendar, refetch: refetchCalendar } = 
     useLeagueCalendar(selectedLeague, selectedSeason)
+  const { schedule: matchDaySchedule, loading: loadingMatchDay, error: errorMatchDay, refetch: refetchMatchDay } =
+    useMatchDay(selectedMatchDayDate)
   const { health, loading: healthLoading, check: checkHealth } = useHealthCheck()
 
   // Filtered leagues with pagination
@@ -104,6 +119,22 @@ function App() {
     setShowCalendar(true)
     refetchCalendar()
   }, [refetchCalendar])
+
+  const handleMatchDayDateChange = useCallback((date) => {
+    setSelectedMatchDayDate(date)
+  }, [])
+
+  const handleMatchDayToday = useCallback(() => {
+    setSelectedMatchDayDate(getChileTodayISO())
+  }, [])
+
+  const handleMatchDayPrev = useCallback(() => {
+    setSelectedMatchDayDate((current) => shiftDate(current, -1))
+  }, [])
+
+  const handleMatchDayNext = useCallback(() => {
+    setSelectedMatchDayDate((current) => shiftDate(current, 1))
+  }, [])
 
   const addToast = useCallback((message, type) => {
     const id = Date.now()
@@ -171,6 +202,20 @@ function App() {
             />
           </>
         )
+      case 'day':
+        return (
+          <MatchDayView
+            schedule={matchDaySchedule}
+            loading={loadingMatchDay}
+            error={errorMatchDay}
+            selectedDate={selectedMatchDayDate}
+            onDateChange={handleMatchDayDateChange}
+            onToday={handleMatchDayToday}
+            onPrev={handleMatchDayPrev}
+            onNext={handleMatchDayNext}
+            onRetry={refetchMatchDay}
+          />
+        )
       default:
         return null
     }
@@ -203,6 +248,12 @@ function App() {
           onClick={() => setActiveTab('db')}
         >
           💾 En DB ({allDbLeagues?.length || 0})
+        </button>
+        <button 
+          className={`tab ${activeTab === 'day' ? 'active' : ''}`}
+          onClick={() => setActiveTab('day')}
+        >
+          📅 Partidos
         </button>
         <button 
           className={`tab ${activeTab === 'analysis' ? 'active' : ''}`}

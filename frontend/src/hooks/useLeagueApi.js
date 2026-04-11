@@ -124,3 +124,17 @@ export function useLeagueCalendar(leagueId, season = 2026) {
 
   return { calendar: data, loading, error, refetch }
 }
+
+export function useMatchDay(date = null) {
+  const { data, loading, error, execute } = useApiCall(
+    () => leagueApi.getMatchDay(date)
+  )
+
+  useEffect(() => {
+    execute()
+  }, [date])
+
+  const refetch = useCallback(() => execute(), [execute])
+
+  return { schedule: data, loading, error, refetch }
+}
