@@ -90,6 +90,7 @@ class LeagueStatisticsService:
             except Exception as exc:
                 # Tables may not exist yet (pre-migration) — fall through to legacy
                 logger.debug(f"Canonical tables unavailable: {exc}")
+                await session.rollback()
             
             # R7.5: Fallback to legacy league_mapping if canonical model returns nothing
             # DEPRECATED: league_mapping table is deprecated. This fallback will be removed
@@ -120,6 +121,7 @@ class LeagueStatisticsService:
                         )
                 except Exception as exc:
                     logger.debug(f"Legacy league_mapping unavailable: {exc}")
+                    await session.rollback()
             
             # If neither model found mappings, use original league_id
             if not related_league_ids:

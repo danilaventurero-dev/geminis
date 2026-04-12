@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo } from 'react'
+import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { 
   useAvailableLeagues, 
   useLeagueAnalyze, 
@@ -7,7 +7,10 @@ import {
   useHealthCheck,
   useAllLeaguesStatus,
   useLeagueCalendar,
-  useMatchDay
+  useMatchDay,
+  usePredictDay,
+  usePredictMatch,
+  useLeaguesByCountry
 } from './hooks/useLeagueApi'
 import { LeagueList } from './components/LeagueList'
 import { LeagueDetail } from './components/LeagueDetail'
@@ -37,13 +40,18 @@ function App() {
   const [selectedExternalId, setSelectedExternalId] = useState(null)
   const [selectedSeason, setSelectedSeason] = useState(2026)
   const [selectedMatchDayDate, setSelectedMatchDayDate] = useState(() => getChileTodayISO())
+  const [predictingMatchId, setPredictingMatchId] = useState(null)
+  const [predictionJob, setPredictionJob] = useState(null)
+  const [predictionMatchesById, setPredictionMatchesById] = useState({})
   const [toasts, setToasts] = useState([])
   const [currentPage, setCurrentPage] = useState(1)
   const [showCalendar, setShowCalendar] = useState(false)
   const [filteredLeagues, setFilteredLeagues] = useState([])
+  const eventSourceRef = useRef(null)
 
   // API hooks
   const { leagues, loading, error, refetch: refetchLeagues } = useAvailableLeagues()
+  const { leagues: countryLeagues, loading: loadingCountry, error: errorCountry, fetchByCountry } = useLeaguesByCountry()
   const { leagues: allDbLeagues, loading: loadingDb, error: errorDb, refetch: refetchDbLeagues } = useAllLeaguesStatus()
   const { analysis, loading: loadingAnalysis, error: errorAnalysis, refetch: refetchAnalysis } = 
     useLeagueAnalyze(selectedLeague, selectedSeason)
@@ -55,7 +63,147 @@ function App() {
     useLeagueCalendar(selectedLeague, selectedSeason)
   const { schedule: matchDaySchedule, loading: loadingMatchDay, error: errorMatchDay, refetch: refetchMatchDay } =
     useMatchDay(selectedMatchDayDate)
+  const { run: runPredictDay, loading: predictingDay } = usePredictDay()
+  const { run: runPredictMatch } = usePredictMatch()
   const { health, loading: healthLoading, check: checkHealth } = useHealthCheck()
+
+  const addToast = useCallback((message, type) => {
+    const id = Date.now()
+    setToasts(prev => [...prev, { id, message, type }])
+    setTimeout(() => {
+      setToasts(prev => prev.filter(t => t.id !== id))
+    }, 5000)
+  }, [])
+
+  const dismissToast = useCallback((id) => {
+    setToasts(prev => prev.filter(t => t.id !== id))
+  }, [])
+
+  const predictionBusy = Boolean(predictionJob && ['queued', 'running'].includes(predictionJob.status))
+
+  const clearPredictionStream = useCallback(() => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close()
+      eventSourceRef.current = null
+    }
+  }, [])
+
+  const applyPredictionSnapshot = useCallback((snapshot) => {
+    console.log('[State] applyPredictionSnapshot:', snapshot.status)
+    setPredictionJob(snapshot)
+    const matches = {}
+    ;(snapshot.matches || []).forEach((match) => {
+      matches[match.match_id] = match
+      console.log('[State] Added match:', match.home_team, 'best_line:', match.best_line ? 'YES' : 'NO')
+    })
+    setPredictionMatchesById(matches)
+    setPredictingMatchId(snapshot.match_id || null)
+    console.log('[State] predictionMatchesById keys:', Object.keys(matches))
+  }, [])
+
+  const applyPredictionMatchUpdate = useCallback((matchUpdate) => {
+    const matchId = matchUpdate.match?.match_id || matchUpdate.match_id
+    console.log('[State] applyPredictionMatchUpdate:', matchId, 'best_line:', matchUpdate.best_line ? 'YES' : 'NO')
+    if (matchId) {
+      setPredictionMatchesById((current) => ({
+        ...current,
+        [matchId]: matchUpdate,
+      }))
+    }
+  }, [])
+
+  const applyPredictionProgress = useCallback((progress) => {
+    setPredictionJob((current) => (current ? { ...current, ...progress } : current))
+  }, [])
+
+  const finalizePredictionJob = useCallback((status, payload = {}) => {
+    setPredictionJob((current) => (current ? {
+      ...current,
+      status,
+      matches_total: payload.total_matches ?? payload.matches_total ?? current.matches_total,
+      matches_processed: payload.matches_processed ?? current.matches_processed,
+      predictions_generated: payload.predictions_generated ?? current.predictions_generated,
+      value_bets_identified: payload.value_bets_identified ?? current.value_bets_identified,
+      warnings: payload.warnings ?? current.warnings,
+      errors: payload.errors ?? current.errors,
+      ...payload,
+    } : current))
+    setPredictingMatchId(null)
+  }, [])
+
+  const startPredictionStream = useCallback((jobId) => {
+    clearPredictionStream()
+    console.log('[SSE] Connecting to job:', jobId)
+    const source = new EventSource(`/api/predictions/jobs/${jobId}/stream`)
+
+    source.addEventListener('snapshot', (event) => {
+      const data = JSON.parse(event.data)
+      console.log('[SSE] Snapshot received:', data.status, 'matches:', data.matches?.length)
+      data.matches?.forEach(m => console.log('  match:', m.home_team, 'best_line:', m.best_line))
+      applyPredictionSnapshot(data)
+    })
+
+    source.addEventListener('job-start', (event) => {
+      applyPredictionProgress({ ...JSON.parse(event.data), status: 'running' })
+    })
+
+    source.addEventListener('match-started', (event) => {
+      const payload = JSON.parse(event.data)
+      const match = payload.match
+      setPredictionMatchesById((current) => ({
+        ...current,
+        [match.match_id]: {
+          ...(current[match.match_id] || match),
+          ...match,
+          status: 'running',
+          lines: current[match.match_id]?.lines || [],
+          warnings: current[match.match_id]?.warnings || [],
+          errors: current[match.match_id]?.errors || [],
+        },
+      }))
+    })
+
+    source.addEventListener('match-updated', (event) => {
+      applyPredictionMatchUpdate(JSON.parse(event.data))
+    })
+
+    source.addEventListener('progress', (event) => {
+      applyPredictionProgress(JSON.parse(event.data))
+    })
+
+    source.addEventListener('job-completed', (event) => {
+      const payload = JSON.parse(event.data)
+      finalizePredictionJob('completed', payload.summary || {})
+      source.close()
+      eventSourceRef.current = null
+      addToast('Proceso de picks completado', 'success')
+    })
+
+    source.addEventListener('job-failed', (event) => {
+      const payload = JSON.parse(event.data)
+      finalizePredictionJob('failed', { errors: payload.error ? [payload.error] : [] })
+      source.close()
+      eventSourceRef.current = null
+      addToast(`Error en job de predicción: ${payload.error || 'desconocido'}`, 'error')
+    })
+
+    source.onerror = (err) => {
+      console.error('[SSE] Error:', err, 'readyState:', source.readyState)
+      if (source.readyState === EventSource.CLOSED) {
+        console.log('[SSE] Connection closed')
+      }
+    }
+    
+    source.onopen = () => {
+      console.log('[SSE] Connection opened')
+    }
+
+    eventSourceRef.current = source
+  }, [clearPredictionStream, applyPredictionSnapshot, applyPredictionMatchUpdate, applyPredictionProgress, finalizePredictionJob, addToast])
+
+  useEffect(() => {
+    return () => clearPredictionStream()
+  }, [clearPredictionStream])
 
   // Filtered leagues with pagination
   const leaguesToDisplay = filteredLeagues.length > 0 ? filteredLeagues : leagues
@@ -68,6 +216,22 @@ function App() {
     setFilteredLeagues(filtered)
     setCurrentPage(1)
   }, [])
+
+  const handleCountryFilter = useCallback(async (country) => {
+    if (!country) {
+      await refetchLeagues()
+      setFilteredLeagues([])
+      return
+    }
+    
+    try {
+      const results = await fetchByCountry(country)
+      setFilteredLeagues(results)
+      setCurrentPage(1)
+    } catch (err) {
+      console.error('Error fetching leagues by country:', err)
+    }
+  }, [fetchByCountry, refetchLeagues])
 
   // Handlers
   const handleSelectLeague = useCallback((league) => {
@@ -104,7 +268,7 @@ function App() {
     } catch (err) {
       addToast(`Error al sincronizar: ${err.message}`, 'error')
     }
-  }, [activate, selectedExternalId, selectedLeague, refetchLeagues, refetchAnalysis, refetchDbLeagues, refetchCalendar])
+  }, [activate, selectedExternalId, selectedLeague, refetchLeagues, refetchAnalysis, refetchDbLeagues, refetchCalendar, addToast])
 
   const handleRefreshAll = useCallback(() => {
     checkHealth()
@@ -119,6 +283,63 @@ function App() {
     setShowCalendar(true)
     refetchCalendar()
   }, [refetchCalendar])
+
+  const handleGenerateDayPredictions = useCallback(async (date) => {
+    try {
+      console.log('[App] Generating day predictions for:', date)
+      const result = await runPredictDay(date)
+      console.log('[App] Job created:', result.job_id)
+      setPredictionJob({
+        job_id: result.job_id,
+        job_type: 'day',
+        status: result.status,
+        target_date: result.target_date,
+        match_id: null,
+        matches_total: 0,
+        matches_processed: 0,
+        predictions_generated: 0,
+        value_bets_identified: 0,
+        warnings: [],
+        errors: [],
+        matches: [],
+      })
+      setPredictionMatchesById({})
+      console.log('[App] Starting SSE stream for job:', result.job_id)
+      startPredictionStream(result.job_id)
+      addToast('Job de picks del día en curso', 'success')
+    } catch (err) {
+      console.error('[App] Error:', err)
+      addToast(`Error al generar picks del día: ${err.message}`, 'error')
+    }
+  }, [runPredictDay, startPredictionStream, addToast])
+
+  const handleGenerateMatchPrediction = useCallback(async (matchId) => {
+    setPredictingMatchId(matchId)
+    try {
+      const result = await runPredictMatch(matchId)
+      setPredictionJob({
+        job_id: result.job_id,
+        job_type: 'match',
+        status: result.status,
+        target_date: result.target_date,
+        match_id: matchId,
+        matches_total: 1,
+        matches_processed: 0,
+        predictions_generated: 0,
+        value_bets_identified: 0,
+        warnings: [],
+        errors: [],
+        matches: [],
+      })
+      setPredictionMatchesById({})
+      startPredictionStream(result.job_id)
+      addToast('Job de pick individual en curso', 'success')
+    } catch (err) {
+      addToast(`Error al generar pick: ${err.message}`, 'error')
+    } finally {
+      setPredictingMatchId(null)
+    }
+  }, [runPredictMatch, startPredictionStream, addToast])
 
   const handleMatchDayDateChange = useCallback((date) => {
     setSelectedMatchDayDate(date)
@@ -136,29 +357,19 @@ function App() {
     setSelectedMatchDayDate((current) => shiftDate(current, 1))
   }, [])
 
-  const addToast = useCallback((message, type) => {
-    const id = Date.now()
-    setToasts(prev => [...prev, { id, message, type }])
-    setTimeout(() => {
-      setToasts(prev => prev.filter(t => t.id !== id))
-    }, 5000)
-  }, [])
-
-  const dismissToast = useCallback((id) => {
-    setToasts(prev => prev.filter(t => t.id !== id))
-  }, [])
-
   // Render tabs
   const renderTabContent = () => {
     switch (activeTab) {
       case 'available':
         return (
           <>
-            <LeagueFilters 
-              leagues={leagues}
-              onFilterChange={handleFilterChange}
-              totalCount={leaguesToDisplay.length}
-            />
+             <LeagueFilters 
+               leagues={leagues}
+               onFilterChange={handleFilterChange}
+               onCountryChange={handleCountryFilter}
+               totalCount={leaguesToDisplay.length}
+             />
+
             <LeagueList
               leagues={paginatedLeagues}
               loading={loading}
@@ -214,6 +425,13 @@ function App() {
             onPrev={handleMatchDayPrev}
             onNext={handleMatchDayNext}
             onRetry={refetchMatchDay}
+            onGenerateDay={handleGenerateDayPredictions}
+            onGenerateMatch={handleGenerateMatchPrediction}
+            predictingDay={predictingDay || predictionBusy}
+            predictingMatchId={predictionBusy && predictionJob?.job_type === 'match' ? predictionJob.match_id : predictingMatchId}
+            predictionBusy={predictionBusy}
+            predictionJob={predictionJob}
+            predictionMatchesById={predictionMatchesById}
           />
         )
       default:

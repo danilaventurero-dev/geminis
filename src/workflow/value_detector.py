@@ -8,7 +8,7 @@ Stores value bets in database.
 import logging
 from typing import Optional
 from datetime import datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from src.workflow.models import ValueBet
 from src.database_manager import DatabaseManager
@@ -178,7 +178,7 @@ class ValueDetector:
                 
                 query = text("""
                     INSERT INTO value_bets 
-                    (match_id, home_team, away_team, match_date,
+                    (id, match_id, home_team, away_team, match_date,
                      market_type, bet_type, goal_line,
                      expected_home_goals, expected_away_goals,
                      model_probability, confidence,
@@ -186,7 +186,7 @@ class ValueDetector:
                      edge, expected_value, recommended_stake,
                      odds_timestamp, detected_at)
                     VALUES 
-                    (:match_id, :home_team, :away_team, :match_date,
+                    (:id, :match_id, :home_team, :away_team, :match_date,
                      'over_under', :bet_type, :goal_line,
                      :expected_home_goals, :expected_away_goals,
                      :model_prob, :confidence,
@@ -196,6 +196,7 @@ class ValueDetector:
                 """)
                 
                 await session.execute(query, {
+                    'id': uuid4(),
                     'match_id': value_bet.match_id,
                     'home_team': home_team,
                     'away_team': away_team,

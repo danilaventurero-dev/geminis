@@ -1,0 +1,196 @@
+{
+  "migrated": {
+    "match": {
+      "match_id": "11111111-1111-1111-1111-111111111111",
+      "league_id": "22222222-2222-2222-2222-222222222222",
+      "match_external_id": 101,
+      "league_external_id": 140,
+      "league_name": "La Liga",
+      "country": "Spain",
+      "season": 2025,
+      "home_team": "A",
+      "away_team": "B",
+      "kickoff_time": "2026-04-10T15:00:00"
+    },
+    "odds": {
+      "calls": [
+        {
+          "league_external_id": 140,
+          "season": 2025
+        }
+      ],
+      "extracted": [
+        {
+          "goal_line": 2.5,
+          "over_odds": 1.8,
+          "under_odds": 2.0,
+          "bookmaker": "Bet365"
+        },
+        {
+          "goal_line": 3.5,
+          "over_odds": 2.9,
+          "under_odds": 1.45,
+          "bookmaker": "Bet365"
+        }
+      ]
+    },
+    "margin_removed": [
+      {
+        "goal_line": 2.5,
+        "over_odds": 1.8,
+        "under_odds": 2.0,
+        "fair_prob_over": 0.526316,
+        "fair_prob_under": 0.473684
+      },
+      {
+        "goal_line": 3.5,
+        "over_odds": 2.9,
+        "under_odds": 1.45,
+        "fair_prob_over": 0.333333,
+        "fair_prob_under": 0.666667
+      }
+    ],
+    "predictions": [
+      {
+        "goal_line": 2.5,
+        "model_prob_over": 0.61,
+        "model_prob_under": 0.39,
+        "expected_home_goals": 1.4,
+        "expected_away_goals": 1.1
+      },
+      {
+        "goal_line": 3.5,
+        "model_prob_over": 0.61,
+        "model_prob_under": 0.39,
+        "expected_home_goals": 1.4,
+        "expected_away_goals": 1.1
+      }
+    ],
+    "value_detections": [
+      {
+        "goal_line": 2.5,
+        "bet_type": "over",
+        "model_prob": 0.61,
+        "market_odds": 1.8,
+        "implied_prob": 0.526316,
+        "edge": 0.08,
+        "stake": 2.0
+      },
+      {
+        "goal_line": 3.5,
+        "bet_type": "over",
+        "model_prob": 0.61,
+        "market_odds": 2.9,
+        "implied_prob": 0.333333,
+        "edge": 0.08,
+        "stake": 2.0
+      }
+    ],
+    "summary": {
+      "total_matches": 1,
+      "matches_processed": 1,
+      "predictions_generated": 2,
+      "value_bets_identified": 2,
+      "warnings": [],
+      "errors": []
+    }
+  },
+  "legacy": {
+    "match": {
+      "match_id": "11111111-1111-1111-1111-111111111111",
+      "league_id": "22222222-2222-2222-2222-222222222222",
+      "match_external_id": 101,
+      "league_external_id": 140,
+      "league_name": "La Liga",
+      "country": "Spain",
+      "season": 2025,
+      "home_team": "A",
+      "away_team": "B",
+      "kickoff_time": "2026-04-10T15:00:00"
+    },
+    "odds": {
+      "calls": [
+        {
+          "match_id": "11111111-1111-1111-1111-111111111111",
+          "home_team": "A",
+          "away_team": "B",
+          "competition": "La Liga"
+        }
+      ],
+      "extracted": [
+        {
+          "goal_line": 2.5,
+          "over_odds": 1.8,
+          "under_odds": 2.0,
+          "bookmaker": "Bet365"
+        },
+        {
+          "goal_line": 3.5,
+          "over_odds": 2.9,
+          "under_odds": 1.45,
+          "bookmaker": "Bet365"
+        }
+      ]
+    },
+    "margin_removed": [
+      {
+        "goal_line": 2.5,
+        "over_odds": 1.8,
+        "under_odds": 2.0,
+        "fair_prob_over": 0.526316,
+        "fair_prob_under": 0.473684
+      },
+      {
+        "goal_line": 3.5,
+        "over_odds": 2.9,
+        "under_odds": 1.45,
+        "fair_prob_over": 0.333333,
+        "fair_prob_under": 0.666667
+      }
+    ],
+    "predictions": [
+      {
+        "goal_line": 2.5,
+        "model_prob_over": 0.61,
+        "model_prob_under": 0.39,
+        "expected_home_goals": 1.4,
+        "expected_away_goals": 1.1
+      },
+      {
+        "goal_line": 3.5,
+        "model_prob_over": 0.61,
+        "model_prob_under": 0.39,
+        "expected_home_goals": 1.4,
+        "expected_away_goals": 1.1
+      }
+    ],
+    "value_detections": [
+      {
+        "goal_line": 2.5,
+        "bet_type": "over",
+        "model_prob": 0.61,
+        "market_odds": 1.8,
+        "implied_prob": 0.526316,
+        "edge": 0.08,
+        "stake": 2.0
+      },
+      {
+        "goal_line": 3.5,
+        "bet_type": "over",
+        "model_prob": 0.61,
+        "market_odds": 2.9,
+        "implied_prob": 0.333333,
+        "edge": 0.08,
+        "stake": 2.0
+      }
+    ],
+    "summary": {
+      "total_matches": 1,
+      "matches_processed": 1,
+      "predictions_generated": 2,
+      "value_bets_identified": 2,
+      "warnings": [],
+      "errors": []
+    }
+  }
+}

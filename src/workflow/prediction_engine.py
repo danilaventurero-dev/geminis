@@ -9,7 +9,7 @@ import logging
 import math
 from typing import List
 from datetime import datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from src.workflow.models import Prediction
 from src.expected_goals_engine import ExpectedGoalsEngine
@@ -92,7 +92,9 @@ class PredictionEngine:
             goal_line=goal_line,
             model_prob_over=prob_over,
             model_prob_under=prob_under,
-            created_at=datetime.utcnow()
+            created_at=datetime.utcnow(),
+            expected_home_goals=xg_result.expected_home_goals,
+            expected_away_goals=xg_result.expected_away_goals,
         )
         
         # Store in database
@@ -211,14 +213,14 @@ class PredictionEngine:
                 # Insert prediction (will be updated with odds later)
                 query = text("""
                     INSERT INTO match_predictions 
-                    (match_id, home_team, away_team, league_name, match_date,
+                    (id, match_id, home_team, away_team, league_name, match_date,
                      expected_home_goals, expected_away_goals, 
                      model_prob_over_25, model_prob_under_25, goal_line,
                      market_odds_over_25, market_odds_under_25,
                      implied_prob_over_25, implied_prob_under_25,
                      bookmaker, edge_over, edge_under, odds_timestamp, predicted_at)
                     VALUES 
-                    (:match_id, :home_team, :away_team, :league_name, :match_date,
+                    (:id, :match_id, :home_team, :away_team, :league_name, :match_date,
                      :expected_home_goals, :expected_away_goals,
                      :model_prob_over, :model_prob_under, :goal_line,
                      0, 0, 0, 0, 'Pending', 0, 0, :predicted_at, :predicted_at)
@@ -231,6 +233,7 @@ class PredictionEngine:
                 """)
                 
                 await session.execute(query, {
+                    'id': uuid4(),
                     'match_id': prediction.match_id,
                     'home_team': home_team,
                     'away_team': away_team,

@@ -33,6 +33,13 @@ stop_servers() {
     sleep 1
 }
 
+run_migrations() {
+    log_info "Ejecutando migraciones de base de datos..."
+    cd "$PROJECT_DIR"
+    PYTHONPATH=. alembic upgrade head
+    log_info "Migraciones completadas"
+}
+
 start_api() {
     log_info "Iniciando API en puerto $API_PORT..."
     cd "$PROJECT_DIR"
@@ -66,10 +73,30 @@ case "${1:-start}" in
         echo "   API:      http://localhost:$API_PORT"
         echo "   Frontend: http://localhost:$FRONTEND_PORT"
         ;;
+    migrate)
+        run_migrations
+        ;;
+    start-migrate)
+        stop_servers
+        run_migrations
+        start_api && start_frontend
+        echo ""
+        log_info "Listo!"
+        echo "   API:      http://localhost:$API_PORT"
+        echo "   Frontend: http://localhost:$FRONTEND_PORT"
+        ;;
     stop)  stop_servers; log_info "Detenidos" ;;
     status)
         curl -s http://localhost:$API_PORT/health >/dev/null 2>&1 && log_info "API OK" || log_warn "API down"
         curl -s http://localhost:$FRONTEND_PORT >/dev/null 2>&1 && log_info "Frontend OK" || log_warn "Frontend down"
         ;;
-    *) echo "Usage: $0 {start|stop|status}" ;;
+    *) echo "Usage: $0 {start|start-migrate|migrate|stop|status}"
+       echo ""
+       echo "Commands:"
+       echo "  start          - Iniciar servidores sin migraciones"
+       echo "  start-migrate  - Ejecutar migraciones y luego iniciar servidores"
+       echo "  migrate        - Solo ejecutar migraciones"
+       echo "  stop           - Detener servidores"
+       echo "  status         - Ver estado de servidores"
+       ;;
 esac

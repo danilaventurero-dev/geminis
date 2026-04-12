@@ -17,6 +17,8 @@ from src.data_mapper import DataMapper
 from src.database_manager import DatabaseManager
 from src.models import League, Match
 from src.logging_config import get_logger
+from src.infrastructure.database.canonical_league_repository import CanonicalLeagueRepositoryImpl
+from src.team_statistics_service import TeamStatisticsService
 
 
 logger = get_logger(__name__)
@@ -38,7 +40,9 @@ class SyncOrchestrator:
         self,
         api_client: APIClient,
         data_mapper: DataMapper,
-        database_manager: DatabaseManager
+        database_manager: DatabaseManager,
+        canonical_repo: Optional[CanonicalLeagueRepositoryImpl] = None,
+        team_stats_service: Optional[TeamStatisticsService] = None
     ):
         """
         Initialize the sync orchestrator.
@@ -47,12 +51,16 @@ class SyncOrchestrator:
             api_client: API client for fetching data
             data_mapper: Data mapper for transforming API responses
             database_manager: Database manager for persistence
+            canonical_repo: Repository for canonical leagues (activation control)
+            team_stats_service: Service for calculating team statistics
         
         Requirements: 2.1, 2.2, 4.2, 5.1
         """
         self.api_client = api_client
         self.data_mapper = data_mapper
         self.database_manager = database_manager
+        self.canonical_repo = canonical_repo
+        self.team_stats_service = team_stats_service
         
         logger.info("SyncOrchestrator initialized")
     
@@ -172,6 +180,7 @@ class SyncOrchestrator:
         2. Fetch only fixtures from last sync date (incremental)
         3. Transform matches using DataMapper
         4. Upsert matches to DB (update existing, insert new)
+        5. Validate data health and update league activation status
         
         Args:
             league_id: League ID
@@ -239,6 +248,10 @@ class SyncOrchestrator:
                     )
                     continue
             
+            # --- Data Health Check Phase ---
+            if self.canonical_repo and self.team_stats_service:
+                await self._validate_league_health(league_id, season)
+
             logger.info(
                 "Match synchronization completed",
                 league_id=league_id,
@@ -259,6 +272,65 @@ class SyncOrchestrator:
                 exc_info=True
             )
             return 0
+
+    async def _validate_league_health(self, external_league_id: int, season: int):
+        """
+        Validates if all teams in the league have sufficient data for predictions.
+        Deactivates the league in canonical_leagues if health check fails.
+        """
+        logger.info(f"Running health check for league {external_league_id} season {season}")
+        
+        try:
+            # 1. Find the canonical league ID
+            mapping = await self.canonical_repo.find_mapping("api-football", external_league_id, season)
+            if not mapping:
+                logger.warning(f"No canonical mapping found for league {external_league_id}, skipping health check")
+                return
+
+            canonical_id = mapping.canonical_league_id
+            
+            # 2. Get all teams in this league for this season
+            async with self.database_manager._get_session() as session:
+                from sqlalchemy import text
+                teams_query = text("""
+                    SELECT DISTINCT home_team_id FROM matches 
+                    WHERE league_id = (SELECT id FROM leagues WHERE external_id = :ext_id AND season = :season)
+                """)
+                # We only need one set of IDs to check if they have FT matches
+                # A better implementation would query team_external_mappings
+                res = await session.execute(teams_query, {"ext_id": external_league_id, "season": season})
+                teams = [row[0] for row in res.fetchall() if row[0]]
+
+            if not teams:
+                logger.warning(f"No teams found for league {external_league_id}, marking as inactive")
+                await self.canonical_repo.set_active(canonical_id, False)
+                return
+
+            # 3. Check each team's stats
+            is_healthy = True
+            missing_teams = []
+            
+            for team_id in teams:
+                stats = await self.team_stats_service.get_season_statistics(
+                    internal_team_id=team_id,
+                    league_id=None, # Service will use internal_team_id
+                    reference_date=datetime.utcnow(),
+                    season=season
+                )
+                
+                if stats.avg_home_goals_scored is None or stats.avg_away_goals_scored is None:
+                    is_healthy = False
+                    missing_teams.append(str(team_id))
+
+            if not is_healthy:
+                logger.error(f"League {external_league_id} health check FAILED. Teams missing data: {missing_teams}")
+                await self.canonical_repo.set_active(canonical_id, False)
+            else:
+                logger.info(f"League {external_league_id} health check PASSED.")
+                await self.canonical_repo.set_active(canonical_id, True)
+
+        except Exception as e:
+            logger.error(f"Error during league health check: {e}", exc_info=True)
     
     async def sync_odds(self, match_ids: Optional[List[int]] = None) -> int:
         """

@@ -1,38 +1,43 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState } from 'react'
 
-export function LeagueFilters({ leagues, onFilterChange, totalCount }) {
+export function LeagueFilters({ leagues, onFilterChange, onCountryChange, totalCount }) {
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedCountry, setSelectedCountry] = useState('')
-
+  
   // Get unique countries from leagues
-  const countries = [...new Set(leagues.map(l => l.country).filter(Boolean))].sort()
-
-  useEffect(() => {
-    const filtered = leagues.filter(league => {
+  const countries = React.useMemo(
+    () => [...new Set(leagues.map(l => l.country).filter(Boolean))].sort(),
+    [leagues]
+  )
+  
+  // Filter function (Now only for search term, country is handled by API)
+  const getFiltered = React.useCallback(() => {
+    return leagues.filter(league => {
       const matchesSearch = !searchTerm || 
         league.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
         league.external_id.toString().includes(searchTerm)
       
-      const matchesCountry = !selectedCountry || league.country === selectedCountry
-      
-      return matchesSearch && matchesCountry
+      return matchesSearch
     })
-    
-    onFilterChange(filtered)
-  }, [searchTerm, selectedCountry, leagues, onFilterChange])
-
+  }, [searchTerm, leagues])
+  
   const handleSearchChange = (e) => {
     setSearchTerm(e.target.value)
+    onFilterChange(getFiltered())
   }
-
+  
   const handleCountryChange = (e) => {
-    setSelectedCountry(e.target.value)
+    const country = e.target.value
+    setSelectedCountry(country)
+    onCountryChange(country)
   }
-
+  
   const clearFilters = () => {
     setSearchTerm('')
     setSelectedCountry('')
+    onFilterChange(leagues)
   }
+
 
   const hasFilters = searchTerm || selectedCountry
 

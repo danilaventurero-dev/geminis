@@ -174,7 +174,7 @@ class ExpectedGoalsEngine:
                     })
                     row = result.fetchone()
                     if row:
-                        home_team_id = UUID(row[0])
+                        home_team_id = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
             
             if not away_team_id and request.away_team:
                 logger.warning(f"Using deprecated name-based lookup for away team: {request.away_team}")
@@ -196,7 +196,7 @@ class ExpectedGoalsEngine:
                     })
                     row = result.fetchone()
                     if row:
-                        away_team_id = UUID(row[0])
+                        away_team_id = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
             
             # Validate we have team IDs
             if not home_team_id or not away_team_id:

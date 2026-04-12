@@ -103,3 +103,9 @@ class CanonicalLeagueRepository(ABC):
         self, canonical_league_id: UUID
     ) -> List[LeagueAlias]:
         ...
+
+    @abstractmethod
+    async def get_mappings_for_league(
+        self, canonical_league_id: UUID
+    ) -> List[LeagueSourceMapping]:
+        ...

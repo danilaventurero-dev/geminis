@@ -78,9 +78,22 @@ export const leagueApi = {
     return request(`/matches/day${params}`)
   },
 
+  async runPredictionsForDay(date = null) {
+    const params = date ? `?date=${encodeURIComponent(date)}` : ''
+    return request(`/predictions/day${params}`, {
+      method: 'POST',
+    })
+  },
+
+  async runPredictionsForMatch(matchId) {
+    return request(`/predictions/match/${matchId}`, {
+      method: 'POST',
+    })
+  },
+
   async checkHealth() {
     try {
-      return await request('/health')
+      return await fetch('/health').then(r => r.json()).catch(() => ({ status: 'unhealthy' }))
     } catch {
       return { status: 'unhealthy' }
     }

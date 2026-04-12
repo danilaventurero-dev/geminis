@@ -25,7 +25,7 @@ function shiftDate(dateStr, deltaDays) {
   }).format(date)
 }
 
-function MatchRow({ match }) {
+function MatchRow({ match, onGenerateMatch, predictingMatchId, prediction, predictionBusy }) {
   const isFinished = match.status === 'FT'
   const isLive = ['1H', 'HT', '2H', 'ET', 'P', 'LIVE', 'INT', 'BT', 'PEN'].includes(match.status)
   const score = isFinished
@@ -41,6 +41,8 @@ function MatchRow({ match }) {
       })
     : '--:--'
 
+  console.log('[MatchRow] render:', match.home_team, 'prediction:', prediction ? 'YES' : 'NO', 'best_line:', prediction?.best_line ? 'YES' : 'NO')
+
   return (
     <div className="day-match-card">
       <div className="day-match-time">{kickoff}</div>
@@ -52,11 +54,57 @@ function MatchRow({ match }) {
       <div className={`day-match-status status-${match.status.toLowerCase()}`}>
         {match.status}
       </div>
+      <button
+        className="btn btn-secondary day-predict-btn"
+        onClick={() => onGenerateMatch(match.match_id)}
+        disabled={predictionBusy || predictingMatchId === match.match_id}
+      >
+        {predictingMatchId === match.match_id ? 'Calculando...' : 'Generar pick'}
+      </button>
+
+      {prediction && (
+        <div className="day-match-picks">
+          <div className="day-picks-header">
+            <strong>
+              {prediction.status === 'running'
+                ? 'Calculando pick...'
+                : prediction.best_line
+                  ? '✓ Mejor pick'
+                  : prediction.lines && prediction.lines.length > 0
+                    ? 'Sin valor suficiente'
+                    : prediction.errors && prediction.errors.length > 0
+                      ? 'Sin pick'
+                      : 'Sin resultado'}
+            </strong>
+          </div>
+
+          {prediction.best_line && (
+            <div className="day-picks-list">
+              <div className="day-pick-line day-pick-best">
+                <span className="day-pick-main">
+                  {prediction.best_line.value_bet_type} {prediction.best_line.goal_line}
+                </span>
+                <span>Edge: {(Number(prediction.best_line.value_edge || 0) * 100).toFixed(1)}%</span>
+                <span>Cuota: {prediction.best_line.over_odds}/{prediction.best_line.under_odds}</span>
+                <span>{prediction.best_line.bookmaker}</span>
+              </div>
+            </div>
+          )}
+
+          {prediction.errors && prediction.errors.length > 0 && (
+            <div className="day-picks-errors">
+              {prediction.errors.slice(0, 3).map((error, i) => (
+                <div key={i}>{error}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }
 
-function LeagueSection({ league }) {
+function LeagueSection({ league, onGenerateMatch, predictingMatchId, predictionBusy, predictionMatchesById }) {
   return (
     <section className="day-league-section">
       <header className="day-league-header">
@@ -70,7 +118,14 @@ function LeagueSection({ league }) {
       </header>
       <div className="day-matches-list">
         {league.matches.map((match) => (
-          <MatchRow key={match.match_id} match={match} />
+          <MatchRow
+            key={match.match_id}
+            match={match}
+            onGenerateMatch={onGenerateMatch}
+            predictingMatchId={predictingMatchId}
+            prediction={predictionMatchesById?.[match.match_id]}
+            predictionBusy={predictionBusy}
+          />
         ))}
       </div>
     </section>
@@ -87,6 +142,13 @@ export function MatchDayView({
   onPrev,
   onNext,
   onRetry,
+  onGenerateDay,
+  onGenerateMatch,
+  predictingDay,
+  predictingMatchId,
+  predictionBusy,
+  predictionJob,
+  predictionMatchesById,
 }) {
   if (loading) {
     return (
@@ -116,6 +178,10 @@ export function MatchDayView({
           <button className="nav-btn" onClick={onNext}>Siguiente →</button>
         </div>
 
+        <button className="btn btn-primary" onClick={() => onGenerateDay(selectedDate)} disabled={predictingDay}>
+          {predictingDay ? 'Calculando picks...' : 'Generar picks del día'}
+        </button>
+
         <div className="day-date-picker">
           <input
             type="date"
@@ -124,6 +190,14 @@ export function MatchDayView({
           />
         </div>
       </div>
+
+      {predictionJob && (
+        <div className="day-job-banner">
+          <span>
+            Job {predictionJob.status} · {predictionJob.matches_processed}/{predictionJob.matches_total} partidos · {predictionJob.predictions_generated} picks
+          </span>
+        </div>
+      )}
 
       <div className="match-day-header">
         <div>
@@ -140,7 +214,14 @@ export function MatchDayView({
       ) : (
         <div className="day-leagues-list">
           {schedule.leagues.map((league) => (
-            <LeagueSection key={league.league_id} league={league} />
+            <LeagueSection
+              key={league.league_id}
+              league={league}
+              onGenerateMatch={onGenerateMatch}
+              predictingMatchId={predictingMatchId}
+              predictionBusy={predictionBusy}
+              predictionMatchesById={predictionMatchesById}
+            />
           ))}
         </div>
       )}

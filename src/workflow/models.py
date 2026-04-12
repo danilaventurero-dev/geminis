@@ -29,6 +29,8 @@ class Prediction:
     model_prob_over: float
     model_prob_under: float
     created_at: datetime
+    expected_home_goals: float = 0.0
+    expected_away_goals: float = 0.0
 
 
 @dataclass

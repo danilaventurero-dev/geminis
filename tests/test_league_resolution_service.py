@@ -148,12 +148,17 @@ class InMemoryCanonicalLeagueRepository(CanonicalLeagueRepository):
     ) -> List[LeagueAlias]:
         return [a for a in self.aliases if a.canonical_league_id == canonical_league_id]
 
+    async def get_mappings_for_league(
+        self, canonical_league_id: UUID
+    ) -> List[LeagueSourceMapping]:
+        return [m for m in self.mappings if m.canonical_league_id == canonical_league_id]
+
 
 # --- Fixtures ---
 
 
 def _make_league(
-    league_id: UUID | None = None,
+    league_id: Optional[UUID] = None,
     slug: str = "chile-primera-division",
     display_name: str = "Primera División Chile",
     country: str = "Chile",

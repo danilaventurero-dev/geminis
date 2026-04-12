@@ -98,22 +98,6 @@ class DatabaseManager:
         
         logger.info("Database engine and connection pool initialized")
     
-    async def create_tables(self):
-        """
-        Create all database tables if they don't exist.
-        
-        This should be called during system initialization.
-        
-        Requirements: 4.1
-        """
-        if self._engine is None:
-            await self.initialize()
-        
-        async with self._engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        
-        logger.info("Database tables created")
-    
     async def close(self):
         """
         Close the database engine and cleanup connections.

@@ -203,6 +203,18 @@ class CanonicalLeagueRepositoryImpl(CanonicalLeagueRepository):
             )
             await session.commit()
 
+    async def set_active(self, league_id: UUID, is_active: bool) -> None:
+        async with self.db._get_session() as session:
+            await session.execute(
+                text("""
+                    UPDATE canonical_leagues
+                    SET is_active = :is_active, updated_at = NOW()
+                    WHERE id = :id
+                """),
+                {"id": str(league_id), "is_active": is_active},
+            )
+            await session.commit()
+
     # ------------------------------------------------------------------
     # Source Mappings
     # ------------------------------------------------------------------
@@ -374,3 +386,18 @@ class CanonicalLeagueRepositoryImpl(CanonicalLeagueRepository):
                 {"canonical_league_id": str(canonical_league_id)},
             )
             return [self._row_to_alias(row) for row in result.fetchall()]
+
+    async def get_mappings_for_league(
+        self, canonical_league_id: UUID
+    ) -> List[LeagueSourceMapping]:
+        async with self.db._get_session() as session:
+            result = await session.execute(
+                text(f"""
+                    SELECT {self._MAPPING_COLS}
+                    FROM league_source_mappings
+                    WHERE canonical_league_id = :canonical_league_id
+                    ORDER BY season DESC
+                """),
+                {"canonical_league_id": str(canonical_league_id)},
+            )
+            return [self._row_to_mapping(row) for row in result.fetchall()]

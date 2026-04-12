@@ -394,6 +394,21 @@ class APIClient:
         logger.debug("Fetching fixture odds", fixture_id=fixture_id)
         return await self._make_request("GET", "/odds", params=params)
     
+    async def get_fixture_statistics(self, fixture_id: int) -> APIResponse:
+        """
+        Get statistics for a specific fixture, including expected goals.
+        
+        Args:
+            fixture_id: Fixture ID
+        
+        Returns:
+            APIResponse with statistics data per team, including expected_goals
+        """
+        params = {'fixture': fixture_id}
+        
+        logger.debug("Fetching fixture statistics", fixture_id=fixture_id)
+        return await self._make_request("GET", "/fixtures/statistics", params=params)
+    
     def get_rate_limit_status(self) -> Dict[str, Any]:
         """
         Get current rate limiter status.

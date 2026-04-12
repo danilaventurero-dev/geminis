@@ -24,6 +24,16 @@ export function useApiCall(apiFn) {
   return { data, loading, error, execute }
 }
 
+export function useLeaguesByCountry() {
+  const { data, loading, error, execute } = useApiCall(
+    (country) => leagueApi.getLeaguesByCountry(country)
+  )
+  
+  const fetchByCountry = useCallback((country) => execute(country), [execute])
+  
+  return { leagues: data || [], loading, error, fetchByCountry }
+}
+
 export function useAvailableLeagues() {
   const { data, loading, error, execute } = useApiCall(leagueApi.getAvailableLeagues)
   
@@ -137,4 +147,24 @@ export function useMatchDay(date = null) {
   const refetch = useCallback(() => execute(), [execute])
 
   return { schedule: data, loading, error, refetch }
+}
+
+export function usePredictDay() {
+  const { data, loading, error, execute } = useApiCall(
+    ({ date }) => leagueApi.runPredictionsForDay(date)
+  )
+
+  const run = useCallback((date = null) => execute({ date }), [execute])
+
+  return { result: data, loading, error, run }
+}
+
+export function usePredictMatch() {
+  const { data, loading, error, execute } = useApiCall(
+    ({ matchId }) => leagueApi.runPredictionsForMatch(matchId)
+  )
+
+  const run = useCallback((matchId) => execute({ matchId }), [execute])
+
+  return { result: data, loading, error, run }
 }

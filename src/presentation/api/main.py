@@ -8,6 +8,8 @@ O con host/port específico:
     python -m uvicorn src.presentation.api.main:app --host 0.0.0.0 --port 8000
 """
 
+import asyncio
+import json
 import os
 from datetime import date, timedelta
 from typing import Optional, List
@@ -15,6 +17,7 @@ from uuid import UUID
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 load_dotenv()
@@ -33,12 +36,14 @@ app = FastAPI(
 api_client = None
 db_manager = None
 league_service = None
+prediction_job_manager = None
+prediction_job_runner = None
 
 
 @app.on_event("startup")
 async def startup():
     """Initialize dependencies."""
-    global api_client, db_manager, league_service
+    global api_client, db_manager, league_service, prediction_job_manager, prediction_job_runner
     
     from src.config_models import DatabaseConfig, APIConfig
     from src.database_manager import DatabaseManager
@@ -57,7 +62,7 @@ async def startup():
     await db_manager.initialize()
     
     api_client = APIClient(APIConfig(
-        api_key=os.getenv("API_FOOTBALL_KEY", os.getenv("API_KEY", "")),
+        api_key=os.getenv("API_FOOTBALL_KEY") or os.getenv("API_KEY") or "MISSING_KEY",
         api_url="https://v3.football.api-sports.io",
         rate_limit_per_minute=30,
         timeout=30.0,
@@ -66,6 +71,11 @@ async def startup():
     league_port = APIFootballLeaguePort(api_client)
     league_repo = DatabaseLeagueRepository(db_manager)
     league_service = LeagueService(league_port, league_repo, api_client)
+    from src.application.prediction.jobs import PredictionJobManager
+    from src.application.prediction.job_runner import PredictionJobRunner
+
+    prediction_job_manager = PredictionJobManager()
+    prediction_job_runner = PredictionJobRunner(db_manager, api_client, prediction_job_manager)
 
 
 @app.on_event("shutdown")
@@ -145,7 +155,8 @@ class LeagueStatusResponse(BaseModel):
     importance: Optional[str] = None
     total_matches: int
     finished_matches: int
-    sincronizada: bool = False
+    is_active: bool = False
+    status_label: str = "Unknown"
 
 
 class LeagueCalendarResponse(BaseModel):
@@ -187,6 +198,146 @@ class MatchDayResponse(BaseModel):
     timezone: str
     total_matches: int
     leagues: List[MatchDayLeagueResponse]
+
+
+class PredictionLineResponse(BaseModel):
+    goal_line: float
+    bookmaker: str
+    over_odds: float
+    under_odds: float
+    fair_prob_over: float
+    fair_prob_under: float
+    model_prob_over: float
+    model_prob_under: float
+    value_bet_type: Optional[str] = None
+    value_edge: Optional[float] = None
+    stake: Optional[float] = None
+
+
+class PredictionMatchResponse(BaseModel):
+    match_id: str
+    match_external_id: int
+    league_id: str
+    league_external_id: int
+    league_name: str
+    country: str
+    season: int
+    home_team: str
+    away_team: str
+    kickoff_time: str
+    lines: List[PredictionLineResponse]
+    warnings: List[str]
+    errors: List[str]
+
+
+class PredictionBatchResponse(BaseModel):
+    target_date: str
+    total_matches: int
+    matches_processed: int
+    predictions_generated: int
+    value_bets_identified: int
+    warnings: List[str]
+    errors: List[str]
+    matches: List[PredictionMatchResponse]
+
+
+class PredictionJobAcceptedResponse(BaseModel):
+    job_id: str
+    status: str
+    target_date: str
+    match_id: Optional[str] = None
+
+
+class PredictionJobMatchResponse(BaseModel):
+    match_id: str
+    match_external_id: int
+    league_id: str
+    league_external_id: int
+    league_name: str
+    country: str
+    season: int
+    home_team: str
+    away_team: str
+    kickoff_time: str
+    status: str
+    lines: List[PredictionLineResponse]
+    best_line: Optional[PredictionLineResponse] = None
+    warnings: List[str]
+    errors: List[str]
+
+
+class PredictionJobResponse(BaseModel):
+    job_id: str
+    job_type: str
+    status: str
+    target_date: str
+    match_id: Optional[str] = None
+    matches_total: int
+    matches_processed: int
+    predictions_generated: int
+    value_bets_identified: int
+    warnings: List[str]
+    errors: List[str]
+    matches: List[PredictionJobMatchResponse]
+
+
+def _row_to_predictable_match(row):
+    from src.application.prediction.use_cases import PredictableMatch
+    return PredictableMatch(
+        match_id=row[0],
+        match_external_id=row[1],
+        league_id=row[2],
+        league_external_id=row[3],
+        league_name=row[4],
+        country=row[5],
+        season=row[6],
+        home_team=row[7],
+        away_team=row[8],
+        kickoff_time=row[9],
+        status=row[10],
+        home_team_id=row[11],
+        away_team_id=row[12],
+    )
+
+
+def _job_snapshot_to_response(snapshot: dict) -> PredictionJobResponse:
+    return PredictionJobResponse(
+        job_id=snapshot["job_id"],
+        job_type=snapshot["job_type"],
+        status=snapshot["status"],
+        target_date=snapshot["target_date"],
+        match_id=snapshot.get("match_id"),
+        matches_total=snapshot.get("matches_total", 0),
+        matches_processed=snapshot.get("matches_processed", 0),
+        predictions_generated=snapshot.get("predictions_generated", 0),
+        value_bets_identified=snapshot.get("value_bets_identified", 0),
+        warnings=snapshot.get("warnings", []),
+        errors=snapshot.get("errors", []),
+        matches=[
+            PredictionJobMatchResponse(
+                match_id=match["match_id"],
+                match_external_id=match["match_external_id"],
+                league_id=match["league_id"],
+                league_external_id=match["league_external_id"],
+                league_name=match["league_name"],
+                country=match["country"],
+                season=match["season"],
+                home_team=match["home_team"],
+                away_team=match["away_team"],
+                kickoff_time=match["kickoff_time"],
+                status=match["status"],
+                lines=[PredictionLineResponse(**line) for line in match.get("lines", [])],
+                best_line=PredictionLineResponse(**match["best_line"]) if match.get("best_line") else None,
+                warnings=match.get("warnings", []),
+                errors=match.get("errors", []),
+            )
+            for match in snapshot.get("matches", [])
+        ],
+    )
+
+
+def _format_sse(event_type: str, payload: dict) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 # ============================================================================
@@ -235,7 +386,7 @@ async def get_available_leagues(
     ]
 
 
-@app.get("/api/leagues/by-country", response_model=List[AvailableLeagueResponse])
+@app.get("/api/leagues/by-country")
 async def get_leagues_by_country(
     country: str = Query(..., description="Country name")
 ):
@@ -243,8 +394,22 @@ async def get_leagues_by_country(
     if league_service is None:
         raise HTTPException(status_code=503, detail="Service not initialized")
     
-    # This would need implementation in the service
-    raise HTTPException(status_code=501, detail="Not implemented yet")
+    leagues = await league_service.get_leagues_by_country(country)
+    
+    return [
+        {
+            "external_id": l.external_id,
+            "name": l.name,
+            "country": l.country,
+            "season": int(l.season) if l.season and str(l.season).isdigit() else 2026,
+            "league_type": l.league_type,
+            "match_count": l.match_count,
+            "exists_in_db": l.exists_in_db
+        }
+        for l in leagues
+    ]
+
+
 
 
 @app.get("/api/leagues/{league_id}/analyze", response_model=LeagueAnalysisResponse)
@@ -551,15 +716,47 @@ async def activate_league(
                 """), {"fid": fid})
                 existing = result.fetchone()
                 
+                # Fetch xG from fixture statistics if match is finished
+                home_xg = None
+                away_xg = None
+                if status == "FT":
+                    xg_resp = await api_client.get_fixture_statistics(fid)
+                    if xg_resp.success and xg_resp.data and xg_resp.data.get("response"):
+                        for team_stats in xg_resp.data["response"]:
+                            team_id = team_stats.get("team", {}).get("id")
+                            xg_val = None
+                            for stat in team_stats.get("statistics", []):
+                                if stat.get("type", "").lower() == "expected goals":
+                                    try:
+                                        xg_val = float(stat.get("value") or 0)
+                                    except (ValueError, TypeError):
+                                        xg_val = None
+                                    break
+                            if team_id and str(team_id) == home_api_id:
+                                home_xg = xg_val
+                            elif team_id and str(team_id) == away_api_id:
+                                away_xg = xg_val
+                        # Fall back to goals as proxy if xG not available
+                        if home_xg is None:
+                            home_xg = home_goals
+                        if away_xg is None:
+                            away_xg = away_goals
+                    else:
+                        # Fall back to goals as proxy
+                        home_xg = home_goals
+                        away_xg = away_goals
+                
                 if existing:
                     await session.execute(text("""
                         UPDATE matches SET 
                             status = :s,
                             home_goals = :hg,
                             away_goals = :ag,
+                            home_xg = :hxg,
+                            away_xg = :axg,
                             round = :round_num
                         WHERE id = :mid
-                    """), {"s": status, "hg": home_goals, "ag": away_goals, "round_num": round_num, "mid": existing[0]})
+                    """), {"s": status, "hg": home_goals, "ag": away_goals, "hxg": home_xg, "axg": away_xg, "round_num": round_num, "mid": existing[0]})
                     await session.commit()
                     matches_updated += 1
                     continue
@@ -614,12 +811,12 @@ async def activate_league(
                         id, external_id, league_id, league_name,
                         home_team, away_team, home_team_normalized, away_team_normalized,
                         home_team_id, away_team_id,
-                        fecha, status, home_goals, away_goals, round
+                        fecha, status, home_goals, away_goals, home_xg, away_xg, round
                     ) VALUES (
                         :id, :eid, :lid, :lname,
                         :home, :away, :hnorm, :anorm,
                         :htid, :atid,
-                        :fecha, :status, :hg, :ag, :round_num
+                        :fecha, :status, :hg, :ag, :hxg, :axg, :round_num
                     )
                 """), {
                     "id": match_uuid, "eid": fid, "lid": league_uuid, "lname": league_name,
@@ -627,7 +824,8 @@ async def activate_league(
                     "hnorm": normalize_name(home_name), "anorm": normalize_name(away_name),
                     "htid": home_uuid, "atid": away_uuid,
                     "fecha": fecha_utc, "status": status, "round_num": round_num,
-                    "hg": home_goals, "ag": away_goals
+                    "hg": home_goals, "ag": away_goals,
+                    "hxg": home_xg, "axg": away_xg,
                 })
                 await session.commit()
                 
@@ -693,9 +891,7 @@ async def get_all_leagues_status():
                     l.competition_type, l.team_type, l.importance,
                     (SELECT COUNT(*) FROM matches WHERE league_id = l.id) as total,
                     (SELECT COUNT(*) FROM matches WHERE league_id = l.id AND status = 'FT') as finished,
-                    EXISTS(
-                        SELECT 1 FROM matches m WHERE m.league_id = l.id AND m.round IS NOT NULL
-                    ) as has_rounds
+                    (SELECT cl.is_active FROM canonical_leagues cl WHERE cl.id = l.id) as is_active
                 FROM leagues l
                 ORDER BY l.season DESC, l.name ASC
             """))
@@ -705,26 +901,41 @@ async def get_all_leagues_status():
             if not rows:
                 return []
             
-            return [
-                LeagueStatusResponse(
-                    league_id=str(row[0]),
-                    external_id=row[1],
-                    name=row[2],
-                    country=row[3],
-                    season=row[4],
-                    league_type=row[5],
-                    competition_type=row[6],
-                    team_type=row[7],
-                    importance=row[8],
-                    total_matches=row[9],
-                    finished_matches=row[10],
-                    sincronizada=bool(row[11])
+            status_responses = []
+            for row in rows:
+                is_active = bool(row[11])
+                exists_in_db = True
+                
+                # Determine label based on canonical state
+                if is_active:
+                    label = "Sincronizada"
+                elif exists_in_db:
+                    label = "En DB"
+                else:
+                    label = "Nueva"
+                    
+                status_responses.append(
+                    LeagueStatusResponse(
+                        league_id=str(row[0]),
+                        external_id=row[1],
+                        name=row[2],
+                        country=row[3],
+                        season=row[4],
+                        league_type=row[5],
+                        competition_type=row[6],
+                        team_type=row[7],
+                        importance=row[8],
+                        total_matches=row[9],
+                        finished_matches=row[10],
+                        is_active=is_active,
+                        status_label=label
+                    )
                 )
-                for row in rows
-            ]
+            return status_responses
     
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 @app.get("/api/leagues/{league_id}/status", response_model=List[LeagueStatusResponse])
@@ -891,6 +1102,103 @@ async def get_league_calendar(league_id: str, season: int = 2026):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# ============================================================================
+# Season Activation Endpoints
+# ============================================================================
+
+@app.get("/api/seasons/{league_slug}/status", response_model=dict)
+async def get_season_status(league_slug: str):
+    """Obtener estado de temporada de una liga."""
+    if db_manager is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
+    from src.domain.services.season_activation_service import SeasonActivationService
+    from src.infrastructure.database.canonical_league_repository import CanonicalLeagueRepositoryImpl
+    from src.application.season_activation.use_cases import GetSeasonStatusUseCase
+
+    repo = CanonicalLeagueRepositoryImpl(db_manager)
+    service = SeasonActivationService(repo)
+    use_case = GetSeasonStatusUseCase(service)
+    result = await use_case.execute(league_slug)
+
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"League '{league_slug}' not found")
+
+    return {
+        "slug": result.slug,
+        "display_name": result.display_name,
+        "current_season": result.current_season,
+        "season_type": result.season_type,
+        "external_id": result.external_id,
+        "available_seasons": result.available_seasons,
+    }
+
+
+@app.post("/api/seasons/{league_slug}/activate", response_model=dict)
+async def activate_season(
+    league_slug: str,
+    season: int = Query(..., description="Season year to activate"),
+    external_id: Optional[int] = Query(None, description="API-Football league ID"),
+):
+    """Activar una nueva temporada para una liga."""
+    if db_manager is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
+    from src.domain.services.season_activation_service import SeasonActivationService
+    from src.infrastructure.database.canonical_league_repository import CanonicalLeagueRepositoryImpl
+    from src.application.season_activation.use_cases import SeasonActivationUseCase, SeasonActivationRequest
+
+    repo = CanonicalLeagueRepositoryImpl(db_manager)
+    service = SeasonActivationService(repo)
+    use_case = SeasonActivationUseCase(service)
+
+    result = await use_case.execute(
+        SeasonActivationRequest(league_slug=league_slug, season=season, external_id=external_id)
+    )
+
+    if not result.success:
+        raise HTTPException(status_code=400, detail=result.message)
+
+    return {
+        "success": result.success,
+        "slug": result.slug,
+        "season": result.season,
+        "message": result.message,
+        "mapping_created": result.mapping_created,
+    }
+
+
+@app.get("/api/seasons/pending-transitions", response_model=dict)
+async def get_pending_transitions():
+    """Detectar transiciones de temporada pendientes."""
+    if db_manager is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
+    from src.domain.services.season_activation_service import SeasonActivationService
+    from src.infrastructure.database.canonical_league_repository import CanonicalLeagueRepositoryImpl
+    from src.application.season_activation.use_cases import DetectPendingTransitionsUseCase
+
+    repo = CanonicalLeagueRepositoryImpl(db_manager)
+    service = SeasonActivationService(repo)
+    use_case = DetectPendingTransitionsUseCase(service)
+    result = await use_case.execute()
+
+    return {
+        "total": result.total,
+        "transitions": [
+            {
+                "slug": t.slug,
+                "display_name": t.display_name,
+                "current_season": t.current_season,
+                "expected_next_season": t.expected_next_season,
+                "season_type": t.season_type,
+                "reason": t.reason,
+            }
+            for t in result.transitions
+        ],
+    }
+
+
 @app.get("/api/matches/day", response_model=MatchDayResponse)
 async def get_match_day(day: Optional[date] = Query(None, alias="date", description="Date in YYYY-MM-DD format (default: today in Chile)")):
     """Obtener partidos del día agrupados por liga sincronizada."""
@@ -931,15 +1239,10 @@ async def get_match_day(day: Optional[date] = Query(None, alias="date", descript
                         m.away_team_id
                     FROM matches m
                     JOIN leagues l ON l.id = m.league_id
+                    JOIN canonical_leagues cl ON cl.id = l.id
                     WHERE m.fecha >= :utc_start
                       AND m.fecha <= :utc_end
-                      AND EXISTS (
-                          SELECT 1
-                          FROM matches ms
-                          WHERE ms.league_id = l.id
-                            AND ms.round IS NOT NULL
-                            AND ms.round > 0
-                      )
+                      AND cl.is_active = true
                     ORDER BY m.fecha ASC, l.name ASC
                 """), {"utc_start": utc_start, "utc_end": utc_end})
 
@@ -1001,6 +1304,77 @@ async def get_match_day(day: Optional[date] = Query(None, alias="date", descript
             )
             for group in schedule.leagues
         ],
+    )
+
+
+@app.post("/api/predictions/day", response_model=PredictionJobAcceptedResponse, status_code=202)
+async def run_predictions_for_day(day: Optional[date] = Query(None, alias="date", description="Date in YYYY-MM-DD format (default: today in Chile)")):
+    if db_manager is None or api_client is None or prediction_job_manager is None or prediction_job_runner is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
+    from src.timezone_utils import get_chile_today
+
+    target_date = day or get_chile_today()
+    job_id = await prediction_job_manager.create_job("day", target_date.isoformat())
+    task = asyncio.create_task(prediction_job_runner.run_day_job(job_id, target_date))
+    await prediction_job_manager.attach_task(job_id, task)
+    return PredictionJobAcceptedResponse(job_id=job_id, status="queued", target_date=target_date.isoformat())
+
+
+@app.post("/api/predictions/match/{match_id}", response_model=PredictionJobAcceptedResponse, status_code=202)
+async def run_predictions_for_match(match_id: UUID):
+    if db_manager is None or api_client is None or prediction_job_manager is None or prediction_job_runner is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
+    match = await prediction_job_runner._fetch_match_by_id(match_id)
+    if not match:
+        raise HTTPException(status_code=404, detail=f"Match {match_id} not found")
+
+    job_id = await prediction_job_manager.create_job("match", match.kickoff_time.date().isoformat(), str(match_id))
+    task = asyncio.create_task(prediction_job_runner.run_match_job(job_id, match_id))
+    await prediction_job_manager.attach_task(job_id, task)
+    return PredictionJobAcceptedResponse(job_id=job_id, status="queued", target_date=match.kickoff_time.date().isoformat(), match_id=str(match_id))
+
+
+@app.get("/api/predictions/jobs/{job_id}", response_model=PredictionJobResponse)
+async def get_prediction_job(job_id: str):
+    if prediction_job_manager is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
+    try:
+        snapshot = await prediction_job_manager.snapshot(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    return _job_snapshot_to_response(snapshot)
+
+
+@app.get("/api/predictions/jobs/{job_id}/stream")
+async def stream_prediction_job(job_id: str):
+    if prediction_job_manager is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+
+    try:
+        snapshot = await prediction_job_manager.snapshot(job_id)
+        queue = await prediction_job_manager.get_queue(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    async def event_generator():
+        yield _format_sse("snapshot", snapshot)
+        while True:
+            event = await queue.get()
+            if event is None:
+                break
+            yield _format_sse(event["event"], event["payload"])
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

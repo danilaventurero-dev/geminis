@@ -426,12 +426,34 @@ class LeagueService:
     """Servicio que integra use cases con adapters."""
     
     def __init__(self, league_port: APIFootballLeaguePort, league_repo: DatabaseLeagueRepository, api_client=None):
+        self.league_port = league_port
         self.list_use_case = ListAvailableLeaguesUseCase(league_port, league_repo)
         self.analyze_use_case = AnalyzeLeagueUseCase(league_port, league_repo)
         self.activate_use_case = ActivateLeagueUseCase(league_port, league_repo)
         self.league_repo = league_repo
         self.api_client = api_client
     
+    async def get_leagues_by_country(self, country: str) -> List[AvailableLeague]:
+        """Listar ligas filtradas por país."""
+        # Get from API via port
+        api_leagues = await self.league_port.get_leagues_by_country(country)
+        
+        # Get current DB IDs to mark existence
+        db_ids = await self.league_repo.get_all_league_ids()
+        
+        return [
+            AvailableLeague(
+                external_id=l["external_id"],
+                name=l["name"],
+                country=l["country"],
+                season=l["season"] if isinstance(l["season"], int) else 2026,
+                league_type=l["league_type"],
+                match_count=0, # Not provided by this specific API endpoint
+                exists_in_db=l["external_id"] in db_ids
+            )
+            for l in api_leagues
+        ]
+
     async def get_available_leagues(self, date_str: str = None) -> List[AvailableLeague]:
         """Listar ligas disponibles."""
         if not date_str:
