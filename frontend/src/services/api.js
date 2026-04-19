@@ -65,8 +65,8 @@ export const leagueApi = {
     return request(`/leagues/${leagueId}/status`)
   },
 
-  async getAllLeaguesStatus() {
-    return request('/leagues/all/status')
+  async getSynchronizedLeagues() {
+    return request('/leagues/synchronized')
   },
 
   async getLeagueCalendar(leagueId, season = 2026) {

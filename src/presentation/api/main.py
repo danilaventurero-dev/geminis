@@ -354,6 +354,14 @@ async def root():
     }
 
 
+@app.get("/api/leagues/synchronized", response_model=List[LeagueStatusResponse])
+async def get_synchronized_leagues():
+    """Obtener todas las ligas ya sincronizadas en el sistema (DB only)."""
+    if league_service is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+    
+    return await league_service.get_synchronized_leagues()
+
 @app.get("/api/leagues/available", response_model=List[AvailableLeagueResponse])
 async def get_available_leagues(
     date_param: Optional[str] = Query(None, description="Date in YYYY-MM-DD format (default: tomorrow)")

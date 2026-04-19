@@ -433,12 +433,75 @@ class LeagueService:
         self.league_repo = league_repo
         self.api_client = api_client
     
-    async def get_leagues_by_country(self, country: str) -> List[AvailableLeague]:
-        """Listar ligas filtradas por país."""
-        # Get from API via port
-        api_leagues = await self.league_port.get_leagues_by_country(country)
+    async def get_synchronized_leagues(self) -> List[LeagueStatusResponse]:
+        """Obtener todas las ligas presentes en la base de datos."""
+        from sqlalchemy import text
         
-        # Get current DB IDs to mark existence
+        async with self.league_repo.db._get_session() as session:
+            result = await session.execute(text("""
+                SELECT 
+                    l.id, l.external_id, l.name, l.country, l.season, l.league_type,
+                    l.competition_type, l.team_type, l.importance,
+                    (SELECT COUNT(*) FROM matches WHERE league_id = l.id) as total,
+                    (SELECT COUNT(*) FROM matches WHERE league_id = l.id AND status = 'FT') as finished,
+                    (SELECT cl.is_active FROM canonical_leagues cl WHERE cl.id = l.id) as is_active
+                FROM leagues l
+                ORDER BY l.season DESC, l.name ASC
+            """))
+            
+            rows = result.fetchall()
+            
+            status_responses = []
+            for row in rows:
+                is_active = bool(row[11])
+                label = "Sincronizada" if is_active else "En DB"
+                
+                status_responses.append(LeagueStatusResponse(
+                    league_id=str(row[0]),
+                    external_id=row[1],
+                    name=row[2],
+                    country=row[3],
+                    season=row[4],
+                    league_type=row[5],
+                    competition_type=row[6],
+                    team_type=row[7],
+                    importance=row[8],
+                    total_matches=row[9],
+                    finished_matches=row[10],
+                    is_active=is_active,
+                    status_label=label
+                ))
+            return status_responses
+
+    async def get_leagues_by_country(self, country: str) -> List[AvailableLeague]:
+        """Listar ligas filtradas por país. Prioriza base de datos para evitar consumo de API."""
+        # 1. Buscar ligas de este país que ya existan en la DB
+        from sqlalchemy import text
+        db_leagues = []
+        async with self.league_repo.db._get_session() as session:
+            result = await session.execute(text("""
+                SELECT external_id, name, country, season, league_type, 1 as exists_in_db
+                FROM leagues
+                WHERE country = :country
+            """), {"country": country})
+            for row in result.fetchall():
+                db_leagues.append(AvailableLeague(
+                    external_id=row[0],
+                    name=row[1],
+                    country=row[2],
+                    season=row[3] if row[3] and str(row[3]).isdigit() else 2026,
+                    league_type=row[4],
+                    match_count=0,
+                    exists_in_db=True
+                ))
+
+        # 2. Si hay ligas en DB, podemos decidir si queremos devolver solo estas 
+        # o si queremos complementar con la API. Para ahorrar API, devolvemos DB.
+        if db_leagues:
+            return db_leagues
+
+        # 3. Fallback a API solo si la DB está vacía para ese país
+        api_leagues = await self.league_port.get_leagues_by_country(country)
         db_ids = await self.league_repo.get_all_league_ids()
         
         return [
@@ -448,7 +511,7 @@ class LeagueService:
                 country=l["country"],
                 season=l["season"] if isinstance(l["season"], int) else 2026,
                 league_type=l["league_type"],
-                match_count=0, # Not provided by this specific API endpoint
+                match_count=0,
                 exists_in_db=l["external_id"] in db_ids
             )
             for l in api_leagues

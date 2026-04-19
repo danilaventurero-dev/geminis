@@ -1,5 +1,6 @@
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { 
+  useSynchronizedLeagues,
   useAvailableLeagues, 
   useLeagueAnalyze, 
   useLeagueStatus, 
@@ -20,6 +21,7 @@ import { Pagination } from './components/Pagination'
 import { MatchCalendar } from './components/MatchCalendar'
 import { MatchDayView, shiftDate } from './components/MatchDayView'
 import { LoadingSpinner } from './components/LoadingSpinner'
+import { DiscoveryPanel } from './components/DiscoveryPanel'
 import './styles/App.css'
 
 const ITEMS_PER_PAGE = 20
@@ -46,10 +48,12 @@ function App() {
   const [toasts, setToasts] = useState([])
   const [currentPage, setCurrentPage] = useState(1)
   const [showCalendar, setShowCalendar] = useState(false)
+  const [showDiscovery, setShowDiscovery] = useState(false)
   const [filteredLeagues, setFilteredLeagues] = useState([])
   const eventSourceRef = useRef(null)
 
   // API hooks
+  const { leagues: synchronizedLeagues, loading: loadingSinc, error: errorSinc, refetch: refetchSinc } = useSynchronizedLeagues()
   const { leagues, loading, error, refetch: refetchLeagues } = useAvailableLeagues()
   const { leagues: countryLeagues, loading: loadingCountry, error: errorCountry, fetchByCountry } = useLeaguesByCountry()
   const { leagues: allDbLeagues, loading: loadingDb, error: errorDb, refetch: refetchDbLeagues } = useAllLeaguesStatus()
@@ -89,21 +93,17 @@ function App() {
   }, [])
 
   const applyPredictionSnapshot = useCallback((snapshot) => {
-    console.log('[State] applyPredictionSnapshot:', snapshot.status)
     setPredictionJob(snapshot)
     const matches = {}
     ;(snapshot.matches || []).forEach((match) => {
       matches[match.match_id] = match
-      console.log('[State] Added match:', match.home_team, 'best_line:', match.best_line ? 'YES' : 'NO')
     })
     setPredictionMatchesById(matches)
     setPredictingMatchId(snapshot.match_id || null)
-    console.log('[State] predictionMatchesById keys:', Object.keys(matches))
   }, [])
 
   const applyPredictionMatchUpdate = useCallback((matchUpdate) => {
     const matchId = matchUpdate.match?.match_id || matchUpdate.match_id
-    console.log('[State] applyPredictionMatchUpdate:', matchId, 'best_line:', matchUpdate.best_line ? 'YES' : 'NO')
     if (matchId) {
       setPredictionMatchesById((current) => ({
         ...current,
@@ -133,13 +133,10 @@ function App() {
 
   const startPredictionStream = useCallback((jobId) => {
     clearPredictionStream()
-    console.log('[SSE] Connecting to job:', jobId)
     const source = new EventSource(`/api/predictions/jobs/${jobId}/stream`)
 
     source.addEventListener('snapshot', (event) => {
       const data = JSON.parse(event.data)
-      console.log('[SSE] Snapshot received:', data.status, 'matches:', data.matches?.length)
-      data.matches?.forEach(m => console.log('  match:', m.home_team, 'best_line:', m.best_line))
       applyPredictionSnapshot(data)
     })
 
@@ -188,7 +185,6 @@ function App() {
     })
 
     source.onerror = (err) => {
-      console.error('[SSE] Error:', err, 'readyState:', source.readyState)
       if (source.readyState === EventSource.CLOSED) {
         console.log('[SSE] Connection closed')
       }
@@ -205,8 +201,7 @@ function App() {
     return () => clearPredictionStream()
   }, [clearPredictionStream])
 
-  // Filtered leagues with pagination
-  const leaguesToDisplay = filteredLeagues.length > 0 ? filteredLeagues : leagues
+  const leaguesToDisplay = filteredLeagues.length > 0 ? filteredLeagues : synchronizedLeagues
   const paginatedLeagues = useMemo(() => {
     const start = (currentPage - 1) * ITEMS_PER_PAGE
     return leaguesToDisplay.slice(start, start + ITEMS_PER_PAGE)
@@ -219,7 +214,7 @@ function App() {
 
   const handleCountryFilter = useCallback(async (country) => {
     if (!country) {
-      await refetchLeagues()
+      await refetchSinc()
       setFilteredLeagues([])
       return
     }
@@ -231,9 +226,8 @@ function App() {
     } catch (err) {
       console.error('Error fetching leagues by country:', err)
     }
-  }, [fetchByCountry, refetchLeagues])
+  }, [fetchByCountry, refetchSinc])
 
-  // Handlers
   const handleSelectLeague = useCallback((league) => {
     setSelectedExternalId(null)
     setSelectedLeague(league.external_id)
@@ -262,22 +256,22 @@ function App() {
         await refetchAnalysis()
         await refetchCalendar()
       }
-      await refetchLeagues()
+      await refetchSinc()
       await refetchDbLeagues()
       setShowCalendar(true)
     } catch (err) {
       addToast(`Error al sincronizar: ${err.message}`, 'error')
     }
-  }, [activate, selectedExternalId, selectedLeague, refetchLeagues, refetchAnalysis, refetchDbLeagues, refetchCalendar, addToast])
+  }, [activate, selectedExternalId, selectedLeague, refetchSinc, refetchAnalysis, refetchDbLeagues, refetchCalendar, addToast])
 
   const handleRefreshAll = useCallback(() => {
     checkHealth()
-    refetchLeagues()
+    refetchSinc()
     refetchDbLeagues()
     if (selectedLeague) {
       refetchAnalysis()
     }
-  }, [checkHealth, refetchLeagues, refetchDbLeagues, selectedLeague, refetchAnalysis])
+  }, [checkHealth, refetchSinc, refetchDbLeagues, selectedLeague, refetchAnalysis])
 
   const handleViewCalendar = useCallback(() => {
     setShowCalendar(true)
@@ -286,9 +280,7 @@ function App() {
 
   const handleGenerateDayPredictions = useCallback(async (date) => {
     try {
-      console.log('[App] Generating day predictions for:', date)
       const result = await runPredictDay(date)
-      console.log('[App] Job created:', result.job_id)
       setPredictionJob({
         job_id: result.job_id,
         job_type: 'day',
@@ -304,11 +296,9 @@ function App() {
         matches: [],
       })
       setPredictionMatchesById({})
-      console.log('[App] Starting SSE stream for job:', result.job_id)
       startPredictionStream(result.job_id)
       addToast('Job de picks del día en curso', 'success')
     } catch (err) {
-      console.error('[App] Error:', err)
       addToast(`Error al generar picks del día: ${err.message}`, 'error')
     }
   }, [runPredictDay, startPredictionStream, addToast])
@@ -357,31 +347,48 @@ function App() {
     setSelectedMatchDayDate((current) => shiftDate(current, 1))
   }, [])
 
-  // Render tabs
   const renderTabContent = () => {
     switch (activeTab) {
       case 'available':
+        if (synchronizedLeagues.length === 0 && !loadingSinc) {
+          return (
+            <div className="empty-state-container" style={{ textAlign: 'center', padding: '40px', marginTop: '20px' }}>
+              <div className="empty-state-card" style={{ background: 'var(--card-bg)', padding: '30px', borderRadius: '12px', boxShadow: '0 4px 6px rgba(0,0,0,0.1)' }}>
+                <h2 style={{ fontSize: '24px', marginBottom: '10px' }}>No hay ligas sincronizadas</h2>
+                <p style={{ marginBottom: '20px', color: 'var(--text-secondary)' }}>Tu base de datos está vacía. Comienza descubriendo ligas por país para activarlas.</p>
+                <button 
+                  className="btn btn-primary btn-lg" 
+                  onClick={() => setShowDiscovery(true)}
+                  style={{ padding: '12px 24px', fontSize: '16px' }}
+                >
+                  🚀 Descubrir Nuevas Ligas
+                </button>
+              </div>
+            </div>
+          )
+        }
+
         return (
           <>
-             <LeagueFilters 
-               leagues={leagues}
-               onFilterChange={handleFilterChange}
-               onCountryChange={handleCountryFilter}
-               totalCount={leaguesToDisplay.length}
-             />
+            <LeagueFilters 
+              leagues={synchronizedLeagues}
+              onFilterChange={handleFilterChange}
+              onCountryChange={handleCountryFilter}
+              totalCount={synchronizedLeagues.length}
+            />
 
             <LeagueList
               leagues={paginatedLeagues}
-              loading={loading}
-              error={error}
+              loading={loadingSinc}
+              error={errorSinc}
               onSelectLeague={handleSelectLeague}
               selectedLeagueId={selectedLeague}
-              onRetry={refetchLeagues}
+              onRetry={refetchSinc}
             />
-            {leaguesToDisplay.length > ITEMS_PER_PAGE && (
+            {synchronizedLeagues.length > ITEMS_PER_PAGE && (
               <Pagination
                 currentPage={currentPage}
-                totalItems={leaguesToDisplay.length}
+                totalItems={synchronizedLeagues.length}
                 itemsPerPage={ITEMS_PER_PAGE}
                 onPageChange={setCurrentPage}
               />
@@ -459,7 +466,7 @@ function App() {
           className={`tab ${activeTab === 'available' ? 'active' : ''}`}
           onClick={() => setActiveTab('available')}
         >
-          📡 Disponibles ({leagues.length})
+          📡 Disponibles ({synchronizedLeagues.length})
         </button>
         <button 
           className={`tab ${activeTab === 'db' ? 'active' : ''}`}
@@ -496,8 +503,13 @@ function App() {
       <main className="app-content">
         {renderTabContent()}
       </main>
+      
+      <DiscoveryPanel 
+        isOpen={showDiscovery} 
+        onClose={() => setShowDiscovery(false)} 
+        onSyncComplete={refetchSinc}
+      />
 
-      {/* Calendar Overlay - visible from any tab */}
       {showCalendar && (
         <MatchCalendar
           calendar={calendar}
@@ -507,7 +519,6 @@ function App() {
         />
       )}
 
-      {/* Toasts */}
       <div className="toast-container">
         {toasts.map(toast => (
           <div key={toast.id} className={`toast toast-${toast.type}`}>

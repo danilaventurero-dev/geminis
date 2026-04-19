@@ -34,6 +34,18 @@ export function useLeaguesByCountry() {
   return { leagues: data || [], loading, error, fetchByCountry }
 }
 
+export function useSynchronizedLeagues() {
+  const { data, loading, error, execute } = useApiCall(leagueApi.getSynchronizedLeagues)
+  
+  useEffect(() => {
+    execute()
+  }, [])
+  
+  const refetch = useCallback(() => execute(), [execute])
+  
+  return { leagues: data || [], loading, error, refetch }
+}
+
 export function useAvailableLeagues() {
   const { data, loading, error, execute } = useApiCall(leagueApi.getAvailableLeagues)
   
