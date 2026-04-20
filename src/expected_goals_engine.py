@@ -153,31 +153,42 @@ class ExpectedGoalsEngine:
             home_team_id = request.home_team_id if hasattr(request, 'home_team_id') and request.home_team_id else None
             away_team_id = request.away_team_id if hasattr(request, 'away_team_id') and request.away_team_id else None
             
-            # If team_ids not provided, look them up by name (deprecated path)
+            # If team_ids not provided, look them up by external_id (preferred) or name (fallback)
             if not home_team_id and request.home_team:
-                logger.warning(f"Using deprecated name-based lookup for home team: {request.home_team}")
+                logger.warning(f"Looking up home team: {request.home_team}")
                 async with self.team_stats_service.db_manager._get_session() as session:
                     from sqlalchemy import text
                     from src.name_normalizer import normalize_name
                     
                     home_normalized = normalize_name(request.home_team)
+                    # Priority: 1) season NULL (any season) 2) specific season 3) any season
                     lookup_query = text("""
                         SELECT internal_team_id
                         FROM team_external_mappings
-                        WHERE team_name_normalized = :team_name_normalized
-                        AND season = :season
+                        WHERE (team_name_normalized = :team_name_normalized OR external_id = :external_id)
+                        AND (season IS NULL OR season = :season)
+                        ORDER BY season DESC NULLS FIRST
                         LIMIT 1
                     """)
+                    # Try to find by external_id if it's a number
+                    ext_id = None
+                    try:
+                        if hasattr(request, 'home_team_external_id'):
+                            ext_id = str(request.home_team_external_id)
+                    except:
+                        pass
+                    
                     result = await session.execute(lookup_query, {
                         'team_name_normalized': home_normalized,
-                        'season': season
+                        'season': season,
+                        'external_id': ext_id or home_normalized
                     })
                     row = result.fetchone()
                     if row:
                         home_team_id = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
             
             if not away_team_id and request.away_team:
-                logger.warning(f"Using deprecated name-based lookup for away team: {request.away_team}")
+                logger.warning(f"Looking up away team: {request.away_team}")
                 async with self.team_stats_service.db_manager._get_session() as session:
                     from sqlalchemy import text
                     from src.name_normalizer import normalize_name
@@ -186,13 +197,22 @@ class ExpectedGoalsEngine:
                     lookup_query = text("""
                         SELECT internal_team_id
                         FROM team_external_mappings
-                        WHERE team_name_normalized = :team_name_normalized
-                        AND season = :season
+                        WHERE (team_name_normalized = :team_name_normalized OR external_id = :external_id)
+                        AND (season IS NULL OR season = :season)
+                        ORDER BY season DESC NULLS FIRST
                         LIMIT 1
                     """)
+                    ext_id = None
+                    try:
+                        if hasattr(request, 'away_team_external_id'):
+                            ext_id = str(request.away_team_external_id)
+                    except:
+                        pass
+                    
                     result = await session.execute(lookup_query, {
                         'team_name_normalized': away_normalized,
-                        'season': season
+                        'season': season,
+                        'external_id': ext_id or away_normalized
                     })
                     row = result.fetchone()
                     if row:

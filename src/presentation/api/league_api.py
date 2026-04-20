@@ -125,16 +125,24 @@ class APIFootballLeaguePort:
             return []
         
         api_leagues = resp.data.get("response", [])
-        return [
-            {
-                "external_id": l["league"]["id"],
-                "name": l["league"]["name"],
-                "country": l["league"]["country"],
-                "season": l["league"].get("season", {}),
-                "league_type": l["league"].get("type", "League"),
-            }
-            for l in api_leagues
-        ]
+        
+        # Deduplicar por external_id - mantener solo una instancia por liga
+        seen_ids = set()
+        unique_leagues = []
+        
+        for l in api_leagues:
+            ext_id = l["league"]["id"]
+            if ext_id not in seen_ids:
+                seen_ids.add(ext_id)
+                unique_leagues.append({
+                    "external_id": ext_id,
+                    "name": l["league"]["name"],
+                    "country": l["league"]["country"],
+                    "season": l["league"].get("season", {}),
+                    "league_type": l["league"].get("type", "League"),
+                })
+        
+        return unique_leagues
     
     async def get_league_info(self, external_id: int) -> Optional[dict]:
         """Obtener información de una liga."""
@@ -150,7 +158,23 @@ class APIFootballLeaguePort:
             "name": api_league["name"],
             "country": api_country.get("name", "World"),
             "type": api_league.get("type", "League"),
+            "season": api_league.get("season")
         }
+
+    async def resolve_current_season(self, external_id: int) -> int:
+        """Resolver la temporada actual o última disponible."""
+        info = await self.get_league_info(external_id)
+        if info and info.get("season"):
+            return int(info["season"])
+        
+        # Fallback: Calcular temporada basada en fecha actual
+        # Si es después de Julio, probablemente sea la temporada del año siguiente
+        from datetime import datetime
+        now = datetime.now()
+        if now.month >= 7:
+            return now.year + 1 if now.month < 12 else now.year
+        return now.year
+
     
     async def get_fixtures(self, league_id: int, season: int) -> List[dict]:
         """Obtener partidos de una liga."""
@@ -434,69 +458,91 @@ class LeagueService:
         self.api_client = api_client
     
     async def get_synchronized_leagues(self) -> List[LeagueStatusResponse]:
-        """Obtener todas las ligas presentes en la base de datos."""
+        """Obtener solo ligas activated (is_active = true)."""
         from sqlalchemy import text
         
-        async with self.league_repo.db._get_session() as session:
-            result = await session.execute(text("""
-                SELECT 
-                    l.id, l.external_id, l.name, l.country, l.season, l.league_type,
-                    l.competition_type, l.team_type, l.importance,
-                    (SELECT COUNT(*) FROM matches WHERE league_id = l.id) as total,
-                    (SELECT COUNT(*) FROM matches WHERE league_id = l.id AND status = 'FT') as finished,
-                    (SELECT cl.is_active FROM canonical_leagues cl WHERE cl.id = l.id) as is_active
-                FROM leagues l
-                ORDER BY l.season DESC, l.name ASC
-            """))
-            
-            rows = result.fetchall()
-            
-            status_responses = []
-            for row in rows:
-                is_active = bool(row[11])
-                label = "Sincronizada" if is_active else "En DB"
+        try:
+            async with self.league_repo.db._get_session() as session:
+                # Solo ligas is_active = true
+                result = await session.execute(text("""
+                    SELECT 
+                        l.id, l.external_id, l.name, l.country, l.season, 
+                        COALESCE(l.league_type, 'League') as league_type,
+                        COALESCE(l.competition_type, 'league') as competition_type,
+                        COALESCE(l.team_type, 'club') as team_type,
+                        COALESCE(l.importance, 'medium') as importance,
+                        COALESCE(matches_cnt.total, 0) as total,
+                        COALESCE(matches_cnt.finished, 0) as finished,
+                        COALESCE(cl.is_active, false) as is_active
+                    FROM leagues l
+                    LEFT JOIN (
+                        SELECT 
+                            league_id,
+                            COUNT(*) as total,
+                            COUNT(CASE WHEN status = 'FT' THEN 1 END) as finished
+                        FROM matches 
+                        GROUP BY league_id
+                    ) matches_cnt ON matches_cnt.league_id = l.id
+                    INNER JOIN canonical_leagues cl ON cl.id = l.id AND cl.is_active = true
+                    ORDER BY l.season DESC, l.name ASC
+                """))
                 
-                status_responses.append(LeagueStatusResponse(
-                    league_id=str(row[0]),
-                    external_id=row[1],
-                    name=row[2],
-                    country=row[3],
-                    season=row[4],
-                    league_type=row[5],
-                    competition_type=row[6],
-                    team_type=row[7],
-                    importance=row[8],
-                    total_matches=row[9],
-                    finished_matches=row[10],
-                    is_active=is_active,
-                    status_label=label
-                ))
-            return status_responses
+                rows = result.fetchall()
+                
+                status_responses = []
+                for row in rows:
+                    is_active = bool(row[11]) if row[11] is not None else False
+                    label = "Sincronizada" if is_active else "En DB"
+                    
+                    status_responses.append(LeagueStatusResponse(
+                        league_id=str(row[0]),
+                        external_id=row[1],
+                        name=row[2],
+                        country=row[3],
+                        season=row[4],
+                        league_type=row[5],
+                        competition_type=row[6],
+                        team_type=row[7],
+                        importance=row[8],
+                        total_matches=row[9] or 0,
+                        finished_matches=row[10] or 0,
+                        is_active=is_active,
+                        status_label=label
+                    ))
+                return status_responses
+        except Exception as e:
+            # Log error and return empty list instead of crashing
+            print(f"Error getting synchronized leagues: {e}")
+            return []
 
     async def get_leagues_by_country(self, country: str) -> List[AvailableLeague]:
         """Listar ligas filtradas por país. Prioriza base de datos para evitar consumo de API."""
         # 1. Buscar ligas de este país que ya existan en la DB
         from sqlalchemy import text
         db_leagues = []
+        seen_ids = set()
         async with self.league_repo.db._get_session() as session:
             result = await session.execute(text("""
-                SELECT external_id, name, country, season, league_type, 1 as exists_in_db
+                SELECT DISTINCT ON (external_id) external_id, name, country, season, league_type
                 FROM leagues
                 WHERE country = :country
+                ORDER BY external_id, season DESC
             """), {"country": country})
             for row in result.fetchall():
-                db_leagues.append(AvailableLeague(
-                    external_id=row[0],
-                    name=row[1],
-                    country=row[2],
-                    season=row[3] if row[3] and str(row[3]).isdigit() else 2026,
-                    league_type=row[4],
-                    match_count=0,
-                    exists_in_db=True
-                ))
+                ext_id = row[0]
+                if ext_id not in seen_ids:
+                    seen_ids.add(ext_id)
+                    db_leagues.append(AvailableLeague(
+                        external_id=ext_id,
+                        name=row[1],
+                        country=row[2],
+                        season=row[3] if row[3] and str(row[3]).isdigit() else 2026,
+                        league_type=row[4],
+                        match_count=0,
+                        exists_in_db=True
+                    ))
 
-        # 2. Si hay ligas en DB, podemos decidir si queremos devolver solo estas 
-        # o si queremos complementar con la API. Para ahorrar API, devolvemos DB.
+        # 2. Si hay ligas en DB, devolverlas (ya deduplicadas)
         if db_leagues:
             return db_leagues
 

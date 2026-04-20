@@ -38,17 +38,19 @@ db_manager = None
 league_service = None
 prediction_job_manager = None
 prediction_job_runner = None
+activation_job_manager = None
 
 
 @app.on_event("startup")
 async def startup():
     """Initialize dependencies."""
-    global api_client, db_manager, league_service, prediction_job_manager, prediction_job_runner
+    global api_client, db_manager, league_service, prediction_job_manager, prediction_job_runner, activation_job_manager
     
     from src.config_models import DatabaseConfig, APIConfig
     from src.database_manager import DatabaseManager
     from src.api_client import APIClient
     from src.presentation.api.league_api import LeagueService, APIFootballLeaguePort, DatabaseLeagueRepository
+    from src.application.activation.jobs import ActivationJobManager
     
     db_manager = DatabaseManager(DatabaseConfig(
         host=os.getenv("DB_HOST", "localhost"),
@@ -73,9 +75,11 @@ async def startup():
     league_service = LeagueService(league_port, league_repo, api_client)
     from src.application.prediction.jobs import PredictionJobManager
     from src.application.prediction.job_runner import PredictionJobRunner
+    from src.application.activation.jobs import ActivationJobManager
 
     prediction_job_manager = PredictionJobManager()
     prediction_job_runner = PredictionJobRunner(db_manager, api_client, prediction_job_manager)
+    activation_job_manager = ActivationJobManager()
 
 
 @app.on_event("shutdown")
@@ -362,6 +366,18 @@ async def get_synchronized_leagues():
     
     return await league_service.get_synchronized_leagues()
 
+@app.get("/api/leagues/debug")
+async def debug_leagues():
+    """Debug: verify leagues in DB."""
+    if league_service is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+    
+    from sqlalchemy import text
+    async with league_service.league_repo.db._get_session() as session:
+        result = await session.execute(text("SELECT id, external_id, name, country, season FROM leagues LIMIT 5"))
+        rows = result.fetchall()
+        return [{"id": r[0], "external_id": r[1], "name": r[2], "country": r[3], "season": r[4]} for r in rows]
+
 @app.get("/api/leagues/available", response_model=List[AvailableLeagueResponse])
 async def get_available_leagues(
     date_param: Optional[str] = Query(None, description="Date in YYYY-MM-DD format (default: tomorrow)")
@@ -570,39 +586,44 @@ async def analyze_league(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/leagues/{league_id}/activate", response_model=LeagueActivationResponse)
+@app.post("/api/leagues/{league_id}/activate")
 async def activate_league(
     league_id: int,
     request: LeagueActivationRequest = LeagueActivationRequest()
 ):
     """
-    Activar/importar una nueva liga.
+    Activar/importar una nuevaliga.
     
-    Obtiene la info de API-Football, crea la liga en DB,
-    e importa todos los partidos con sus team mappings.
+    Retorna inmediatamente un job_id. El progreso se puede seguir via SSE.
     """
-    if api_client is None or db_manager is None:
+    if api_client is None or db_manager is None or activation_job_manager is None:
         raise HTTPException(status_code=503, detail="Service not initialized")
     
     try:
-        # Step 1: Get league info from API and resolve season
+        # Verificar que la liga existe
         resp = await api_client._make_request("GET", "/leagues", params={"id": str(league_id)})
         
         if not resp.success or not resp.data or not resp.data.get("response"):
-            return LeagueActivationResponse(
-                success=False,
-                league_id=None,
-                name="",
-                matches_imported=0,
-                matches_updated=0,
-                teams_created=0,
-                teams_mapped=0,
-                errors=[f"Liga {league_id} no encontrada en API-Football"]
-            )
+            raise HTTPException(status_code=404, detail=f"Liga {league_id} no encontrada")
         
         api_league = resp.data["response"][0]["league"]
-        api_country = resp.data["response"][0]["country"]
         league_name = api_league["name"]
+        
+        # Crear job y retornar inmediatamente
+        job_id = await activation_job_manager.create_job(league_id, league_name)
+        
+        # Iniciar ejecución en background
+        task = asyncio.create_task(
+            _run_activation_job(job_id, league_id, request.season, api_client, db_manager, activation_job_manager)
+        )
+        await activation_job_manager.attach_task(job_id, task)
+        
+        return {"job_id": job_id, "league_id": league_id, "league_name": league_name}
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
         league_type = api_league.get("type", "Cup")
         country = api_country.get("name", "World")
         seasons = resp.data["response"][0].get("seasons", [])
@@ -724,35 +745,11 @@ async def activate_league(
                 """), {"fid": fid})
                 existing = result.fetchone()
                 
-                # Fetch xG from fixture statistics if match is finished
-                home_xg = None
-                away_xg = None
-                if status == "FT":
-                    xg_resp = await api_client.get_fixture_statistics(fid)
-                    if xg_resp.success and xg_resp.data and xg_resp.data.get("response"):
-                        for team_stats in xg_resp.data["response"]:
-                            team_id = team_stats.get("team", {}).get("id")
-                            xg_val = None
-                            for stat in team_stats.get("statistics", []):
-                                if stat.get("type", "").lower() == "expected goals":
-                                    try:
-                                        xg_val = float(stat.get("value") or 0)
-                                    except (ValueError, TypeError):
-                                        xg_val = None
-                                    break
-                            if team_id and str(team_id) == home_api_id:
-                                home_xg = xg_val
-                            elif team_id and str(team_id) == away_api_id:
-                                away_xg = xg_val
-                        # Fall back to goals as proxy if xG not available
-                        if home_xg is None:
-                            home_xg = home_goals
-                        if away_xg is None:
-                            away_xg = away_goals
-                    else:
-                        # Fall back to goals as proxy
-                        home_xg = home_goals
-                        away_xg = away_goals
+                # Skip xG fetching during activation - too slow (rate limited)
+                # xG will be fetched on-demand when generating predictions
+                # Using goals as proxy for quick activation
+                home_xg = home_goals
+                away_xg = away_goals
                 
                 if existing:
                     await session.execute(text("""
@@ -958,32 +955,45 @@ async def get_league_status(league_id: int):
         async with db_manager._get_session() as session:
             result = await session.execute(text("""
                 SELECT 
-                    l.id, l.name, l.country, l.season, l.league_type,
+                    l.id, l.external_id, l.name, l.country, l.season, l.league_type,
                     l.competition_type, l.team_type, l.importance,
-                    (SELECT COUNT(*) FROM matches WHERE league_id = l.id) as total,
-                    (SELECT COUNT(*) FROM matches WHERE league_id = l.id AND status = 'FT') as finished
+                    COALESCE(matches_cnt.total, 0) as total,
+                    COALESCE(matches_cnt.finished, 0) as finished,
+                    COALESCE(cl.is_active, false) as is_active
                 FROM leagues l
+                LEFT JOIN (
+                    SELECT 
+                        league_id,
+                        COUNT(*) as total,
+                        COUNT(CASE WHEN status = 'FT' THEN 1 END) as finished
+                    FROM matches 
+                    GROUP BY league_id
+                ) matches_cnt ON matches_cnt.league_id = l.id
+                LEFT JOIN canonical_leagues cl ON cl.id = l.id
                 WHERE l.external_id = :eid
                 ORDER BY l.season DESC
             """), {"eid": league_id})
             
             rows = result.fetchall()
-            
+
             if not rows:
                 raise HTTPException(status_code=404, detail=f"No hay ligas con ID {league_id}")
             
             return [
                 LeagueStatusResponse(
                     league_id=str(row[0]),
-                    name=row[1],
-                    country=row[2],
-                    season=row[3],
-                    league_type=row[4],
-                    competition_type=row[5],
-                    team_type=row[6],
-                    importance=row[7],
-                    total_matches=row[8],
-                    finished_matches=row[9]
+                    external_id=row[1],
+                    name=row[2],
+                    country=row[3],
+                    season=row[4],
+                    league_type=row[5],
+                    competition_type=row[6],
+                    team_type=row[7],
+                    importance=row[8],
+                    total_matches=row[9] or 0,
+                    finished_matches=row[10] or 0,
+                    is_active=bool(row[11]) if row[11] is not None else False,
+                    status_label="Sincronizada" if (row[11] if row[11] is not None else False) else "En DB"
                 )
                 for row in rows
             ]
@@ -1390,6 +1400,306 @@ async def stream_prediction_job(job_id: str):
 async def health_check():
     """Health check endpoint."""
     return {"status": "healthy"}
+
+
+# ============================================================================
+# Activation Jobs SSE Endpoints
+# ============================================================================
+
+@app.get("/api/leagues/activation/jobs/{job_id}")
+async def get_activation_job(job_id: str):
+    """Obtener estado de un job de activación."""
+    if activation_job_manager is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+    
+    try:
+        state = await activation_job_manager.snapshot(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    
+    return state
+
+
+@app.get("/api/leagues/activation/jobs/{job_id}/stream")
+async def stream_activation_job(job_id: str):
+    """Stream de eventos SSE para el job de activación."""
+    if activation_job_manager is None:
+        raise HTTPException(status_code=503, detail="Service not initialized")
+    
+    try:
+        snapshot = await activation_job_manager.snapshot(job_id)
+        queue = await activation_job_manager.get_queue(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    
+    async def event_generator():
+        yield _format_sse("snapshot", snapshot.__dict__)
+        while True:
+            event = await queue.get()
+            if event is None:
+                break
+            yield _format_sse(event["event"], event["payload"])
+    
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ============================================================================
+# Background Activation Job Runner
+# ============================================================================
+
+async def _import_fixtures_with_xg(fixtures, league_name, league_uuid, season, api_client, db_manager, activation_job_manager, job_id):
+    """Importar fixtures con xG para una temporada."""
+    import asyncio
+    from uuid import uuid4
+    from datetime import datetime
+    from sqlalchemy import text
+    
+    matches_imported = 0
+    teams_created = 0
+    xg_fetched = 0
+    seen_teams = set()
+    
+    for fixture in fixtures:
+        fid = fixture["fixture"]["id"]
+        home_api_id = str(fixture["teams"]["home"]["id"])
+        away_api_id = str(fixture["teams"]["away"]["id"])
+        home_name = fixture["teams"]["home"]["name"]
+        away_name = fixture["teams"]["away"]["name"]
+        status = fixture["fixture"]["status"]["short"]
+        home_goals = fixture["goals"]["home"]
+        away_goals = fixture["goals"]["away"]
+        fecha_utc = datetime.fromisoformat(fixture["fixture"]["date"].replace("Z", "+00:00"))
+        
+        async with db_manager._get_session() as session:
+            result = await session.execute(text("""
+                SELECT internal_match_id FROM match_external_mappings 
+                WHERE source = 'api_football' AND external_id = :fid
+            """), {"fid": fid})
+            mapping_exists = result.fetchone()
+            
+            if mapping_exists:
+                continue
+            
+            home_xg = home_goals
+            away_xg = away_goals
+            if status == "FT":
+                xg_resp = await api_client.get_fixture_statistics(fid)
+                if xg_resp.success and xg_resp.data and xg_resp.data.get("response"):
+                    for team_stats in xg_resp.data["response"]:
+                        team_id = team_stats.get("team", {}).get("id")
+                        xg_val = None
+                        for stat in team_stats.get("statistics", []):
+                            if stat.get("type", "").lower() == "expected goals":
+                                try:
+                                    xg_val = float(stat.get("value") or 0)
+                                except (ValueError, TypeError):
+                                    xg_val = None
+                                break
+                        if team_id and str(team_id) == home_api_id:
+                            home_xg = xg_val if xg_val else home_goals
+                        elif team_id and str(team_id) == away_api_id:
+                            away_xg = xg_val if xg_val else away_goals
+                    xg_fetched += 1
+                    await asyncio.sleep(0.1)
+            
+            if home_api_id not in seen_teams:
+                await session.execute(text("""
+                    INSERT INTO team_external_mappings (internal_team_id, source, external_id, team_name, team_name_normalized, season)
+                    VALUES (:tid, 'api_football', :eid, :name, :tnorm, :season)
+                    ON CONFLICT DO NOTHING
+                """), {"tid": str(uuid4()), "eid": home_api_id, "name": home_name, "tnorm": home_name.upper(), "season": season})
+                seen_teams.add(home_api_id)
+                teams_created += 1
+            
+            if away_api_id not in seen_teams:
+                await session.execute(text("""
+                    INSERT INTO team_external_mappings (internal_team_id, source, external_id, team_name, team_name_normalized, season)
+                    VALUES (:tid, 'api_football', :eid, :name, :tnorm, :season)
+                    ON CONFLICT DO NOTHING
+                """), {"tid": str(uuid4()), "eid": away_api_id, "name": away_name, "tnorm": away_name.upper(), "season": season})
+                seen_teams.add(away_api_id)
+                teams_created += 1
+            
+            match_uuid = str(uuid4())
+            await session.execute(text("""
+                INSERT INTO matches (id, external_id, league_id, league_name, home_team, away_team, home_team_normalized, away_team_normalized, fecha, status, home_goals, away_goals, home_xg, away_xg)
+                VALUES (:id, :eid, :lid, :lname, :home, :away, :hnorm, :anorm, :fecha, :s, :hg, :ag, :hxg, :axg)
+            """), {
+                "id": match_uuid, "eid": fid, "lid": league_uuid, "lname": league_name,
+                "home": home_name, "away": away_name,
+                "hnorm": home_name.upper(), "anorm": away_name.upper(),
+                "fecha": fecha_utc, "s": status,
+                "hg": home_goals, "ag": away_goals,
+                "hxg": home_xg, "axg": away_xg
+            })
+            await session.execute(text("""
+                INSERT INTO match_external_mappings (internal_match_id, source, external_id)
+                VALUES (:mid, 'api_football', :fid)
+            """), {"mid": match_uuid, "fid": fid})
+            matches_imported += 1
+            
+            await session.commit()
+        
+        if matches_imported % 10 == 0:
+            await activation_job_manager.publish_event(job_id, "fixture-imported", {
+                "matches_imported": matches_imported,
+                "teams_created": teams_created,
+                "xg_fetched": xg_fetched
+            })
+    
+    return matches_imported, xg_fetched
+
+
+async def _run_activation_job(
+    job_id: str,
+    league_id: int,
+    season: Optional[int],
+    api_client,
+    db_manager,
+    activation_job_manager
+):
+    """Ejecutar el job de activación en background."""
+    from sqlalchemy import text
+    from uuid import uuid4
+    from datetime import datetime
+    
+    try:
+        await activation_job_manager.start_job(job_id)
+        
+        # Get league info
+        resp = await api_client._make_request("GET", "/leagues", params={"id": str(league_id)})
+        if not resp.success or not resp.data or not resp.data.get("response"):
+            await activation_job_manager.fail_job(job_id, "Liga no encontrada en API")
+            return
+        
+        api_league = resp.data["response"][0]["league"]
+        api_country = resp.data["response"][0]["country"]
+        league_name = api_league["name"]
+        country = api_country.get("name", "World")
+        seasons = resp.data["response"][0].get("seasons", [])
+        
+        # Resolve season
+        provider_current_season = None
+        if seasons:
+            current_season = next((s for s in seasons if s.get("current")), None)
+            if current_season:
+                provider_current_season = current_season.get("year")
+        
+        season = season or provider_current_season
+        if not season:
+            await activation_job_manager.fail_job(job_id, "No se pudo resolver temporada")
+            return
+        
+        # Get or create league in DB
+        async with db_manager._get_session() as session:
+            # Check if league exists
+            result = await session.execute(text("""
+                SELECT id FROM leagues WHERE external_id = :eid AND season = :season
+            """), {"eid": league_id, "season": season})
+            existing = result.fetchone()
+            
+            if existing:
+                league_uuid = existing[0]
+            else:
+                # Create new league
+                league_uuid = uuid4()
+                await session.execute(text("""
+                    INSERT INTO leagues (id, external_id, name, country, season, league_type, team_type, competition_type, importance)
+                    VALUES (:id, :eid, :name, :country, :season, :lt, :tt, :ct, :imp)
+                """), {
+                    "id": league_uuid, "eid": league_id, "name": league_name,
+                    "country": country, "season": season, "lt": "League",
+                    "tt": "club", "ct": "league", "imp": "medium"
+                })
+            await session.commit()
+        
+        await activation_job_manager.publish_event(job_id, "league-created", {
+            "league_uuid": str(league_uuid), "season": season
+        })
+        
+        # Try up to 2 seasons: current and previous
+        MIN_FINISHED_FOR_READY = 10
+        current_season = season
+        max_attempts = 2
+        attempt = 0
+        
+        while attempt < max_attempts:
+            attempt += 1
+            
+            # Get fixtures for current season
+            resp = await api_client.get_fixtures(league_id=league_id, season=current_season)
+            if not resp.success or not resp.data:
+                current_season -= 1
+                continue
+            
+            fixtures = resp.data.get("response", [])
+            total_fixtures = len(fixtures)
+            
+            if total_fixtures == 0:
+                # No fixtures, try previous season
+                current_season -= 1
+                continue
+            
+            # Calculate finished count (FT status) for xG display
+            finished_count = sum(1 for f in fixtures if f.get("fixture", {}).get("status", {}).get("short") == "FT")
+            
+            await activation_job_manager.publish_event(job_id, "fixtures-fetched", {
+                "season": current_season,
+                "total": total_fixtures,
+                "finished_count": finished_count
+            })
+            
+            # Import fixtures and check FT count
+            matches_imported, xg_fetched = await _import_fixtures_with_xg(
+                fixtures, league_name, league_uuid, current_season, 
+                api_client, db_manager, activation_job_manager, job_id
+            )
+            
+            # Check if ready (enough finished matches)
+            if matches_imported >= MIN_FINISHED_FOR_READY:
+                break  # Ready, exit loop
+            
+            # Not enough, try previous season
+            if attempt < max_attempts:
+                current_season -= 1
+                await activation_job_manager.publish_event(job_id, "trying-previous-season", {
+                    "season": current_season,
+                    "imported": matches_imported
+                })
+            else:
+                break  # No more attempts
+        
+        # Completed - activate league in canonical_leagues
+        async with db_manager._get_session() as session:
+            await session.execute(text("""
+                INSERT INTO canonical_leagues (id, slug, display_name, country, season_type, current_season, is_active, created_at, updated_at, league_state)
+                VALUES (:id, :slug, :display_name, :country, 'annual', :season, true, NOW(), NOW(), 'active')
+                ON CONFLICT (id) DO UPDATE SET is_active = true, updated_at = NOW()
+            """), {
+                "id": league_uuid,
+                "slug": league_name.lower().replace(" ", "-"),
+                "display_name": league_name,
+                "country": country,
+                "season": current_season
+            })
+            await session.commit()
+        
+        # Activate in canonical leagues
+        await activation_job_manager.publish_event(job_id, "league-activated", {
+            "league_uuid": str(league_uuid),
+            "matches_imported": matches_imported
+        })
+        
+    except Exception as exc:
+        await activation_job_manager.fail_job(job_id, str(exc))
 
 
 if __name__ == "__main__":

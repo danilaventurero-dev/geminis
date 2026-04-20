@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { leagueApi } from '../services/api'
 
 export function useApiCall(apiFn) {
@@ -36,12 +36,24 @@ export function useLeaguesByCountry() {
 
 export function useSynchronizedLeagues() {
   const { data, loading, error, execute } = useApiCall(leagueApi.getSynchronizedLeagues)
+  const mountedRef = useRef(true)
   
   useEffect(() => {
-    execute()
+    mountedRef.current = true
+    execute().catch(() => {
+      if (mountedRef.current) {
+        // Silently fail on initial load
+      }
+    })
+    return () => { mountedRef.current = false }
   }, [])
   
-  const refetch = useCallback(() => execute(), [execute])
+  const refetch = useCallback(() => {
+    if (!loading) {
+      return execute()
+    }
+    return Promise.resolve()
+  }, [execute, loading])
   
   return { leagues: data || [], loading, error, refetch }
 }
@@ -89,11 +101,114 @@ export function useActivateLeague() {
     ({ leagueId, season }) => leagueApi.activateLeague(leagueId, season)
   )
 
-  const activate = useCallback((leagueId, season = 2026) => {
+  const activate = useCallback((leagueId, season = null) => {
     return execute({ leagueId, season })
   }, [execute])
 
   return { result: data, loading, error, activate }
+}
+
+export function useActivationJob() {
+  const [job, setJob] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+  const eventSourceRef = useRef(null)
+
+  const connect = useCallback((jobId) => {
+    setLoading(true)
+    setError(null)
+    setJob(null)
+    
+    const source = new EventSource(`/api/leagues/activation/jobs/${jobId}/stream`)
+    
+    source.addEventListener('snapshot', (event) => {
+      const data = JSON.parse(event.data)
+      setJob(data)
+      setLoading(false)
+      if (data.status === 'completed' || data.status === 'failed') {
+        source.close()
+      }
+    })
+    
+    source.addEventListener('league-created', (event) => {
+      const data = JSON.parse(event.data)
+      setJob(prev => prev ? { ...prev, ...data } : data)
+    })
+    
+    source.addEventListener('fixtures-fetched', (event) => {
+      const data = JSON.parse(event.data)
+      setJob(prev => prev ? { 
+        ...prev, 
+        fixtures_total: data.total || 0,
+        finished_count: data.finished_count || 0,
+        season: data.season
+      } : {
+        fixtures_total: data.total || 0,
+        finished_count: data.finished_count || 0,
+        season: data.season
+      })
+    })
+    
+    source.addEventListener('fixture-imported', (event) => {
+      const data = JSON.parse(event.data)
+      setJob(prev => prev ? { 
+        ...prev, 
+        matches_imported: data.matches_imported || prev.matches_imported || 0,
+        teams_created: data.teams_created || prev.teams_created || 0,
+        xg_fetched: data.xg_fetched || prev.xg_fetched || 0
+      } : {
+        matches_imported: data.matches_imported || 0,
+        teams_created: data.teams_created || 0,
+        xg_fetched: data.xg_fetched || 0
+      })
+    })
+    
+    source.addEventListener('xg-fetched', (event) => {
+      const data = JSON.parse(event.data)
+      setJob(prev => prev ? { ...prev, ...data } : data)
+    })
+    
+    source.addEventListener('job-completed', (event) => {
+      const data = JSON.parse(event.data)
+      setJob(prev => prev ? { ...prev, status: 'completed', ...data } : { status: 'completed', ...data })
+      setLoading(false)
+      source.close()
+    })
+    
+    source.addEventListener('league-activated', (event) => {
+      const data = JSON.parse(event.data)
+      setJob(prev => prev ? { ...prev, status: 'completed', ...data } : { status: 'completed', ...data })
+      setLoading(false)
+    })
+    
+    source.addEventListener('job-failed', (event) => {
+      const data = JSON.parse(event.data)
+      setJob(prev => prev ? { ...prev, status: 'failed', error: data.error } : { status: 'failed', error: data.error })
+      setError(data.error)
+      setLoading(false)
+      source.close()
+    })
+    
+    source.onerror = (err) => {
+      console.error('SSE error:', err)
+      setLoading(false)
+    }
+    
+    eventSourceRef.current = source
+  }, [])
+
+  const disconnect = useCallback(() => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close()
+      eventSourceRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => disconnect()
+  }, [disconnect])
+
+  return { job, loading, error, connect, disconnect }
 }
 
 export function useHealthCheck() {

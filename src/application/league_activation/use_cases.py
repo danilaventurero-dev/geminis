@@ -288,86 +288,104 @@ class ActivateLeagueUseCase:
     def __init__(self, league_port: LeagueInfoPort, league_repo: LeagueRepositoryPort):
         self.league_port = league_port
         self.league_repo = league_repo
+        # Instanciamos el analizador para validar el readiness
+        self.analyzer = AnalyzeLeagueUseCase(league_port, league_repo)
     
     async def execute(self, external_id: int, season: int) -> LeagueActivationResult:
         """
         Activar una nueva liga en el sistema.
+        Implementa sincronización inteligente: si la temporada actual no tiene 
+        suficientes datos (FT < 10), intenta importar la temporada anterior.
         
         Args:
             external_id: ID de la liga en la fuente
-            season: Temporada
-            
+            season: Temporada inicial a importar
+        
         Returns:
-            LeagueActivationResult con el resultado
+            LeagueActivationResult con el resultado consolidado
         """
         errors = []
+        total_matches_imported = 0
+        total_matches_updated = 0
+        total_teams_created = 0
+        total_teams_mapped = 0
         
-        # 1. Obtener info de la fuente
-        api_league = await self.league_port.get_league_info(external_id)
+        current_season = season
+        attempts = 0
+        max_attempts = 2  # Temporada actual + una anterior
         
-        if not api_league:
-            return LeagueActivationResult(
-                success=False,
-                league_id=None,
-                name="",
-                matches_imported=0,
-                matches_updated=0,
-                teams_created=0,
-                teams_mapped=0,
-                errors=[f"Liga {external_id} no encontrada en API-Football"]
-            )
-        
-        league_name = api_league["name"]
-        country = api_league["country"]
-        league_type = api_league.get("type", "Cup")
-        
-        # 2. Verificar si ya existe
-        existing = await self.league_repo.find_by_external_id(external_id, season)
-        
-        if existing:
-            league_id = existing["id"]
-            league_name = existing["name"]
-        else:
-            # 3. Crear la liga
-            league_id = await self.league_repo.create({
-                "external_id": external_id,
-                "name": league_name,
-                "country": country,
-                "season": season,
-                "league_type": league_type,
-                "competition_type": "league",  # Default
-                "team_type": "club",
-                "importance": "medium"
-            })
-        
-        # 4. Obtener fixtures
-        fixtures = await self.league_port.get_fixtures(external_id, season)
-        
-        # 5. Importar partidos
-        matches_imported = 0
-        matches_updated = 0
-        teams_created = 0
-        teams_mapped = 0
-        
+        while attempts < max_attempts:
+            # 1. Obtener info de la fuente para la temporada actual del ciclo
+            api_league = await self.league_port.get_league_info(external_id)
+            
+            if not api_league:
+                return LeagueActivationResult(
+                    success=False,
+                    league_id=None,
+                    name="",
+                    matches_imported=0,
+                    matches_updated=0,
+                    teams_created=0,
+                    teams_mapped=0,
+                    errors=[f"Liga {external_id} no encontrada en API-Football"]
+                )
+            
+            league_name = api_league["name"]
+            country = api_league["country"]
+            league_type = api_league.get("type", "Cup")
+            
+            # 2. Verificar si ya existe la liga para ESTA temporada
+            existing = await self.league_repo.find_by_external_id(external_id, current_season)
+            
+            if existing:
+                league_id = existing["id"]
+            else:
+                # 3. Crear la liga para la temporada actual del ciclo
+                league_id = await self.league_repo.create({
+                    "external_id": external_id,
+                    "name": league_name,
+                    "country": country,
+                    "season": current_season,
+                    "league_type": league_type,
+                    "competition_type": "league",
+                    "team_type": "club",
+                    "importance": "medium"
+                })
+            
+            # 4. Obtener y importar fixtures de la temporada actual del ciclo
+            fixtures = await self.league_port.get_fixtures(external_id, current_season)
+            
         for fixture in fixtures:
-            result = await self._import_fixture(fixture, league_id, season)
-            matches_imported += result["imported"]
-            matches_updated += result["updated"]
-            teams_created += result["teams_created"]
-            teams_mapped += result["teams_mapped"]
+            result = await self._import_fixture(fixture, league_id, current_season, league_name)
+            total_matches_imported += result["imported"]
+            total_matches_updated += result["updated"]
+            total_teams_created += result["teams_created"]
+            total_teams_mapped += result["teams_mapped"]
+
+            
+            # 5. ANALIZAR READINESS
+            # Verificamos si ya tenemos suficientes partidos FT para generar picks
+            analysis = await self.analyzer.execute(external_id, current_season)
+            if analysis.is_ready_for_picks:
+                break # Ya estamos READY, salimos del bucle
+            
+            # Si no estamos ready, intentamos con la temporada anterior en el siguiente ciclo
+            current_season -= 1
+            attempts += 1
         
         return LeagueActivationResult(
             success=True,
             league_id=league_id,
             name=league_name,
-            matches_imported=matches_imported,
-            matches_updated=matches_updated,
-            teams_created=teams_created,
-            teams_mapped=teams_mapped,
+            matches_imported=total_matches_imported,
+            matches_updated=total_matches_updated,
+            teams_created=total_teams_created,
+            teams_mapped=total_teams_mapped,
             errors=errors
         )
+
     
-    async def _import_fixture(self, fixture: dict, league_id: UUID, season: int) -> dict:
+    async def _import_fixture(self, fixture: dict, league_id: UUID, season: int, league_name: str) -> dict:
         """Importar un fixture individual."""
         from uuid import uuid4
         from src.name_normalizer import normalize_name
@@ -436,7 +454,13 @@ class ActivateLeagueUseCase:
         return {"imported": 1, "updated": 0, "teams_created": teams_created, "teams_mapped": teams_mapped}
     
     async def _get_or_create_team(self, external_id: str, name: str, season: int) -> UUID:
-        """Obtener o crear team mapping."""
+        """Obtener o crear team mapping.
+        
+        El mapping de equipos es INDEPENDIENTE de la season.
+        Un equipo con external_id X siempre tendrá el mismo internal_team_id,
+        sin importar en qué temporada se sincronizó primero.
+        Esto evita errores de mapping cuando se importan múltiples temporadas.
+        """
         from uuid import uuid4
         from src.name_normalizer import normalize_name
         
@@ -445,7 +469,8 @@ class ActivateLeagueUseCase:
         if existing:
             return existing["internal_team_id"]
         
-        # Create new
+        # Create new - NOTA: no guardamos season porque el equipo es el mismo
+        # independientemente de la temporada (Real Madrid es Real Madrid en 2025 y 2026)
         team_id = uuid4()
         await self.league_repo.create_team_mapping({
             "internal_team_id": team_id,
@@ -453,7 +478,7 @@ class ActivateLeagueUseCase:
             "source": "api_football",
             "team_name": name,
             "team_name_normalized": normalize_name(name),
-            "season": season
+            "season": None  # Null = válido para todas las temporadas
         })
         
         return team_id

@@ -54,11 +54,16 @@ export const leagueApi = {
     return request(`/leagues/${leagueId}/analyze?season=${season}`)
   },
 
-  async activateLeague(leagueId, season = 2026) {
+  async activateLeague(leagueId, season = null) {
+    const payload = season ? { season } : {}
     return request(`/leagues/${leagueId}/activate`, {
       method: 'POST',
-      body: JSON.stringify({ season }),
+      body: JSON.stringify(payload),
     })
+  },
+
+  async getActivationJob(jobId) {
+    return request(`/leagues/activation/jobs/${jobId}`)
   },
 
   async getLeagueStatus(leagueId) {

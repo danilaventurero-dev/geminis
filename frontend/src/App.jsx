@@ -37,7 +37,7 @@ function getChileTodayISO() {
 }
 
 function App() {
-  const [activeTab, setActiveTab] = useState('available')
+  const [activeTab, setActiveTab] = useState('synchronized')
   const [selectedLeague, setSelectedLeague] = useState(null)
   const [selectedExternalId, setSelectedExternalId] = useState(null)
   const [selectedSeason, setSelectedSeason] = useState(2026)
@@ -377,6 +377,15 @@ function App() {
               totalCount={synchronizedLeagues.length}
             />
 
+            <button 
+              className="btn-fab"
+              onClick={() => setShowDiscovery(true)}
+              aria-label="Agregar nueva liga"
+              title="Agregar nueva liga"
+            >
+              +
+            </button>
+
             <LeagueList
               leagues={paginatedLeagues}
               loading={loadingSinc}
@@ -466,7 +475,7 @@ function App() {
           className={`tab ${activeTab === 'available' ? 'active' : ''}`}
           onClick={() => setActiveTab('available')}
         >
-          📡 Disponibles ({synchronizedLeagues.length})
+          📡 Sincronizadas ({synchronizedLeagues.length})
         </button>
         <button 
           className={`tab ${activeTab === 'db' ? 'active' : ''}`}

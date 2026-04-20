@@ -1,8 +1,9 @@
 import React from 'react'
 
 export function LeagueCard({ league, onClick, isSelected }) {
-  const statusClass = league.exists_in_db ? 'status-db' : 'status-new'
-  const statusText = league.exists_in_db ? 'En DB' : 'Nueva'
+  const existsInDb = league.exists_in_db !== false && league.external_id != null
+  const statusClass = existsInDb ? 'status-db' : 'status-new'
+  const statusText = existsInDb ? 'En DB' : 'Nueva'
 
   return (
     <div 
