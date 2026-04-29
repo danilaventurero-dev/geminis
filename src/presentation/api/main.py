@@ -39,12 +39,13 @@ league_service = None
 prediction_job_manager = None
 prediction_job_runner = None
 activation_job_manager = None
+daily_scheduler = None
 
 
 @app.on_event("startup")
 async def startup():
     """Initialize dependencies."""
-    global api_client, db_manager, league_service, prediction_job_manager, prediction_job_runner, activation_job_manager
+    global api_client, db_manager, league_service, prediction_job_manager, prediction_job_runner, activation_job_manager, daily_scheduler
     
     from src.config_models import DatabaseConfig, APIConfig
     from src.database_manager import DatabaseManager
@@ -81,11 +82,25 @@ async def startup():
     prediction_job_runner = PredictionJobRunner(db_manager, api_client, prediction_job_manager)
     activation_job_manager = ActivationJobManager()
 
+    # Daily picks scheduler
+    from src.application.scheduler.daily_picks_scheduler import DailyPicksScheduler
+    if os.getenv("DAILY_PICKS_ENABLED", "true").lower() == "true":
+        daily_scheduler = DailyPicksScheduler(
+            prediction_job_runner=prediction_job_runner,
+            prediction_job_manager=prediction_job_manager,
+            hour=int(os.getenv("DAILY_PICKS_HOUR", "8")),
+            minute=int(os.getenv("DAILY_PICKS_MINUTE", "0")),
+            timeout=int(os.getenv("DAILY_PICKS_TIMEOUT", "1800")),
+        )
+        daily_scheduler.start()
+
 
 @app.on_event("shutdown")
 async def shutdown():
     """Cleanup dependencies."""
-    global api_client, db_manager
+    global api_client, db_manager, daily_scheduler
+    if daily_scheduler:
+        daily_scheduler.stop()
     if api_client:
         await api_client.close()
     if db_manager:
@@ -172,6 +187,16 @@ class LeagueCalendarResponse(BaseModel):
     jornadas: list
 
 
+class MatchDayPickResponse(BaseModel):
+    """Pick existente para un partido."""
+    goal_line: float
+    bet_type: str
+    opening_odds: Optional[float] = None
+    model_probability: Optional[float] = None
+    edge: Optional[float] = None
+    result: Optional[str] = None
+
+
 class MatchDayMatchResponse(BaseModel):
     match_id: str
     league_id: str
@@ -187,6 +212,7 @@ class MatchDayMatchResponse(BaseModel):
     away_goals: Optional[int] = None
     home_team_id: Optional[str] = None
     away_team_id: Optional[str] = None
+    existing_picks: Optional[List[MatchDayPickResponse]] = None
 
 
 class MatchDayLeagueResponse(BaseModel):
@@ -216,6 +242,9 @@ class PredictionLineResponse(BaseModel):
     value_bet_type: Optional[str] = None
     value_edge: Optional[float] = None
     stake: Optional[float] = None
+    model_prob_over_raw: Optional[float] = None
+    model_prob_under_raw: Optional[float] = None
+    calibration_method: Optional[str] = None
 
 
 class PredictionMatchResponse(BaseModel):
@@ -734,7 +763,7 @@ async def activate_league(
             home_goals = fixture["goals"]["home"]
             away_goals = fixture["goals"]["away"]
             from datetime import datetime
-            fecha_utc = datetime.fromisoformat(fixture["fixture"]["date"].replace("Z", "+00:00"))
+            fecha_utc = datetime.fromisoformat(fixture["fixture"]["date"].replace("Z", "+00:00")).replace(tzinfo=None)
             
             async with db_manager._get_session() as session:
                 # Check if match exists
@@ -1290,6 +1319,41 @@ async def get_match_day(day: Optional[date] = Query(None, alias="date", descript
     use_case = GetMatchDayUseCase(DatabaseMatchDayRepository(db_manager))
     schedule = await use_case.execute(target_date)
 
+    # Cargar picks existentes de value_picks para los partidos del día
+    existing_picks_by_match = {}
+    if schedule.total_matches > 0:
+        all_match_ids = []
+        for group in schedule.leagues:
+            for match in group.matches:
+                all_match_ids.append(str(match.match_id))
+        
+        if all_match_ids:
+            async with db_manager._get_session() as session:
+                # Construir query con placeholders
+                placeholders = ', '.join([f':mid{i}' for i in range(len(all_match_ids))])
+                params = {f'mid{i}': mid for i, mid in enumerate(all_match_ids)}
+                
+                result = await session.execute(text(f"""
+                    SELECT match_id, goal_line, bet_type, opening_odds, 
+                           model_probability, edge, result
+                    FROM value_picks
+                    WHERE match_id IN ({placeholders})
+                    ORDER BY match_id, goal_line
+                """), params)
+                
+                for row in result.fetchall():
+                    match_id = row[0]
+                    if match_id not in existing_picks_by_match:
+                        existing_picks_by_match[match_id] = []
+                    existing_picks_by_match[match_id].append(MatchDayPickResponse(
+                        goal_line=float(row[1]) if row[1] else 0,
+                        bet_type=row[2] or '',
+                        opening_odds=float(row[3]) if row[3] else None,
+                        model_probability=float(row[4]) if row[4] else None,
+                        edge=float(row[5]) if row[5] else None,
+                        result=row[6],
+                    ))
+
     return MatchDayResponse(
         target_date=schedule.target_date.isoformat(),
         timezone=schedule.timezone,
@@ -1316,6 +1380,7 @@ async def get_match_day(day: Optional[date] = Query(None, alias="date", descript
                         away_goals=match.away_goals,
                         home_team_id=str(match.home_team_id) if match.home_team_id else None,
                         away_team_id=str(match.away_team_id) if match.away_team_id else None,
+                        existing_picks=existing_picks_by_match.get(str(match.match_id)),
                     )
                     for match in group.matches
                 ],
@@ -1330,13 +1395,114 @@ async def run_predictions_for_day(day: Optional[date] = Query(None, alias="date"
     if db_manager is None or api_client is None or prediction_job_manager is None or prediction_job_runner is None:
         raise HTTPException(status_code=503, detail="Service not initialized")
 
+    # Check if daily scheduler is already running a job
+    if daily_scheduler and daily_scheduler.is_running:
+        raise HTTPException(status_code=409, detail="Daily picks job is already running")
+
     from src.timezone_utils import get_chile_today
 
     target_date = day or get_chile_today()
     job_id = await prediction_job_manager.create_job("day", target_date.isoformat())
-    task = asyncio.create_task(prediction_job_runner.run_day_job(job_id, target_date))
+    task = asyncio.create_task(_run_day_job_with_notification(job_id, target_date))
     await prediction_job_manager.attach_task(job_id, task)
     return PredictionJobAcceptedResponse(job_id=job_id, status="queued", target_date=target_date.isoformat())
+
+
+async def _run_day_job_with_notification(job_id: str, target_date):
+    """Run prediction job and send WhatsApp notification when done."""
+    await prediction_job_runner.run_day_job(job_id, target_date)
+
+    # Send WhatsApp after job completes
+    try:
+        from src.infrastructure.notifications.whatsapp_notifier import WhatsAppNotifier
+        notifier = WhatsAppNotifier.from_env()
+        if notifier and daily_scheduler:
+            await daily_scheduler._notify_whatsapp(notifier, target_date.isoformat())
+        elif notifier:
+            # Fallback if scheduler not enabled: query picks and send directly
+            from src.timezone_utils import format_chile_time
+            from datetime import date as date_type
+            from sqlalchemy import text
+            target = target_date if isinstance(target_date, date_type) else date_type.fromisoformat(str(target_date))
+            async with db_manager._get_session() as session:
+                result = await session.execute(text("""
+                    SELECT home_team, away_team, competition, match_date,
+                           goal_line, bet_type, opening_odds, edge, stake
+                    FROM value_picks
+                    WHERE match_date::date = :target_date
+                    ORDER BY match_date ASC
+                """), {"target_date": target})
+                rows = result.fetchall()
+                picks = []
+                for row in rows:
+                    kickoff_str = format_chile_time(row[3]) if row[3] else "??:??"
+                    picks.append({
+                        "home_team": row[0], "away_team": row[1],
+                        "match": f"{row[0]} vs {row[1]}",
+                        "competition": row[2] or "", "kickoff_str": kickoff_str,
+                        "goal_line": row[4], "bet_type": row[5] or "",
+                        "odds": float(row[6]) if row[6] else 0,
+                        "edge": float(row[7]) if row[7] else 0,
+                        "stake": float(row[8]) if row[8] else 5000,
+                    })
+            if picks:
+                await notifier.send_daily_picks(picks, str(target_date))
+            else:
+                await notifier.send_no_picks(str(target_date))
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).error(f"WhatsApp notification failed (non-blocking): {exc}")
+
+
+# ============================================================================
+# Scheduler Endpoints
+# ============================================================================
+
+@app.get("/api/scheduler/status")
+async def get_scheduler_status():
+    """Get daily picks scheduler status."""
+    if daily_scheduler is None:
+        return {"scheduler_running": False, "message": "Scheduler not enabled"}
+    return daily_scheduler.get_status()
+
+
+@app.post("/api/scheduler/trigger", status_code=202)
+async def trigger_daily_picks():
+    """Manually trigger daily picks calculation."""
+    if daily_scheduler is None:
+        raise HTTPException(status_code=400, detail="Scheduler not enabled (set DAILY_PICKS_ENABLED=true)")
+    job_id = await daily_scheduler.trigger_now()
+    if job_id is None:
+        raise HTTPException(status_code=409, detail="A daily picks job is already running")
+    return {"status": "triggered", "job_id": job_id}
+
+
+@app.post("/api/notifications/whatsapp/test")
+async def test_whatsapp_notification():
+    """Send today's picks via WhatsApp (for testing)."""
+    from src.infrastructure.notifications.whatsapp_notifier import WhatsAppNotifier
+    from src.timezone_utils import get_chile_today
+
+    notifier = WhatsAppNotifier.from_env()
+    if not notifier:
+        raise HTTPException(
+            status_code=400,
+            detail="WhatsApp not configured. Set WHATSAPP_PHONE and WHATSAPP_API_KEY in .env"
+        )
+
+    target_date = get_chile_today().isoformat()
+
+    if daily_scheduler:
+        picks = await daily_scheduler._get_today_picks(target_date)
+    else:
+        picks = []
+
+    if picks:
+        ok = await notifier.send_daily_picks(picks, target_date)
+    else:
+        ok = await notifier.send_no_picks(target_date)
+
+    return {"sent": ok, "picks_count": len(picks)}
 
 
 @app.post("/api/predictions/match/{match_id}", response_model=PredictionJobAcceptedResponse, status_code=202)
@@ -1465,7 +1631,36 @@ async def _import_fixtures_with_xg(fixtures, league_name, league_uuid, season, a
     matches_imported = 0
     teams_created = 0
     xg_fetched = 0
-    seen_teams = set()
+    # Cache: api_football_id → internal_team_uuid
+    team_uuid_cache = {}
+    
+    # Pre-load existing team mappings to avoid duplicates
+    async with db_manager._get_session() as session:
+        existing_teams = await session.execute(text(
+            "SELECT external_id, internal_team_id FROM team_external_mappings WHERE source = 'api_football'"
+        ))
+        for row in existing_teams.fetchall():
+            team_uuid_cache[str(row[0])] = row[1]
+    
+    # Resolve canonical_league_id: may differ from league_uuid for pre-migration leagues
+    canonical_league_id = league_uuid
+    async with db_manager._get_session() as session:
+        # First check if league_uuid itself is in canonical_leagues
+        r = await session.execute(text(
+            "SELECT id FROM canonical_leagues WHERE id = :lid"
+        ), {"lid": league_uuid})
+        if not r.fetchone():
+            # Look up via league_source_mappings
+            r2 = await session.execute(text("""
+                SELECT cl.id FROM canonical_leagues cl
+                JOIN league_source_mappings lsm ON lsm.canonical_league_id = cl.id
+                JOIN leagues l ON l.external_id = lsm.external_id
+                WHERE l.id = :lid AND cl.is_active = true
+                LIMIT 1
+            """), {"lid": league_uuid})
+            row = r2.fetchone()
+            if row:
+                canonical_league_id = row[0]
     
     for fixture in fixtures:
         fid = fixture["fixture"]["id"]
@@ -1476,7 +1671,13 @@ async def _import_fixtures_with_xg(fixtures, league_name, league_uuid, season, a
         status = fixture["fixture"]["status"]["short"]
         home_goals = fixture["goals"]["home"]
         away_goals = fixture["goals"]["away"]
-        fecha_utc = datetime.fromisoformat(fixture["fixture"]["date"].replace("Z", "+00:00"))
+        fecha_utc = datetime.fromisoformat(fixture["fixture"]["date"].replace("Z", "+00:00")).replace(tzinfo=None)
+        round_num = fixture.get("league", {}).get("round")
+        # Extract round number from string like "Regular Season - 5"
+        if isinstance(round_num, str):
+            import re
+            m = re.search(r'(\d+)', round_num)
+            round_num = int(m.group(1)) if m else None
         
         async with db_manager._get_session() as session:
             result = await session.execute(text("""
@@ -1486,8 +1687,52 @@ async def _import_fixtures_with_xg(fixtures, league_name, league_uuid, season, a
             mapping_exists = result.fetchone()
             
             if mapping_exists:
+                # Update existing match if FT (results may have changed)
+                if status == "FT" and home_goals is not None:
+                    await session.execute(text("""
+                        UPDATE matches SET status = :s, home_goals = :hg, away_goals = :ag,
+                        fecha = :fecha
+                        WHERE id = :mid
+                    """), {"s": status, "hg": home_goals, "ag": away_goals,
+                           "fecha": fecha_utc, "mid": mapping_exists[0]})
+                    await session.commit()
                 continue
             
+            # Get or create team UUIDs
+            home_team_uuid = team_uuid_cache.get(home_api_id)
+            if not home_team_uuid:
+                home_team_uuid = uuid4()
+                await session.execute(text("""
+                    INSERT INTO team_external_mappings (internal_team_id, source, external_id, team_name, team_name_normalized, season)
+                    VALUES (:tid, 'api_football', :eid, :name, :tnorm, :season)
+                    ON CONFLICT (source, external_id, season) DO NOTHING
+                """), {"tid": home_team_uuid, "eid": home_api_id, "name": home_name, "tnorm": home_name.upper(), "season": season})
+                # Check if it was actually inserted or already existed
+                r = await session.execute(text(
+                    "SELECT internal_team_id FROM team_external_mappings WHERE source = 'api_football' AND external_id = :eid AND season = :season"
+                ), {"eid": home_api_id, "season": season})
+                row = r.fetchone()
+                home_team_uuid = row[0] if row else home_team_uuid
+                team_uuid_cache[home_api_id] = home_team_uuid
+                teams_created += 1
+            
+            away_team_uuid = team_uuid_cache.get(away_api_id)
+            if not away_team_uuid:
+                away_team_uuid = uuid4()
+                await session.execute(text("""
+                    INSERT INTO team_external_mappings (internal_team_id, source, external_id, team_name, team_name_normalized, season)
+                    VALUES (:tid, 'api_football', :eid, :name, :tnorm, :season)
+                    ON CONFLICT (source, external_id, season) DO NOTHING
+                """), {"tid": away_team_uuid, "eid": away_api_id, "name": away_name, "tnorm": away_name.upper(), "season": season})
+                r = await session.execute(text(
+                    "SELECT internal_team_id FROM team_external_mappings WHERE source = 'api_football' AND external_id = :eid AND season = :season"
+                ), {"eid": away_api_id, "season": season})
+                row = r.fetchone()
+                away_team_uuid = row[0] if row else away_team_uuid
+                team_uuid_cache[away_api_id] = away_team_uuid
+                teams_created += 1
+            
+            # Fetch xG for finished matches
             home_xg = home_goals
             away_xg = away_goals
             if status == "FT":
@@ -1510,33 +1755,23 @@ async def _import_fixtures_with_xg(fixtures, league_name, league_uuid, season, a
                     xg_fetched += 1
                     await asyncio.sleep(0.1)
             
-            if home_api_id not in seen_teams:
-                await session.execute(text("""
-                    INSERT INTO team_external_mappings (internal_team_id, source, external_id, team_name, team_name_normalized, season)
-                    VALUES (:tid, 'api_football', :eid, :name, :tnorm, :season)
-                    ON CONFLICT DO NOTHING
-                """), {"tid": str(uuid4()), "eid": home_api_id, "name": home_name, "tnorm": home_name.upper(), "season": season})
-                seen_teams.add(home_api_id)
-                teams_created += 1
-            
-            if away_api_id not in seen_teams:
-                await session.execute(text("""
-                    INSERT INTO team_external_mappings (internal_team_id, source, external_id, team_name, team_name_normalized, season)
-                    VALUES (:tid, 'api_football', :eid, :name, :tnorm, :season)
-                    ON CONFLICT DO NOTHING
-                """), {"tid": str(uuid4()), "eid": away_api_id, "name": away_name, "tnorm": away_name.upper(), "season": season})
-                seen_teams.add(away_api_id)
-                teams_created += 1
-            
-            match_uuid = str(uuid4())
+            match_uuid = uuid4()
             await session.execute(text("""
-                INSERT INTO matches (id, external_id, league_id, league_name, home_team, away_team, home_team_normalized, away_team_normalized, fecha, status, home_goals, away_goals, home_xg, away_xg)
-                VALUES (:id, :eid, :lid, :lname, :home, :away, :hnorm, :anorm, :fecha, :s, :hg, :ag, :hxg, :axg)
+                INSERT INTO matches (id, external_id, league_id, league_name,
+                    home_team, away_team, home_team_normalized, away_team_normalized,
+                    home_team_id, away_team_id, canonical_league_id,
+                    fecha, status, round, home_goals, away_goals, home_xg, away_xg)
+                VALUES (:id, :eid, :lid, :lname,
+                    :home, :away, :hnorm, :anorm,
+                    :htid, :atid, :clid,
+                    :fecha, :s, :round, :hg, :ag, :hxg, :axg)
             """), {
                 "id": match_uuid, "eid": fid, "lid": league_uuid, "lname": league_name,
                 "home": home_name, "away": away_name,
                 "hnorm": home_name.upper(), "anorm": away_name.upper(),
-                "fecha": fecha_utc, "s": status,
+                "htid": home_team_uuid, "atid": away_team_uuid,
+                "clid": canonical_league_id,
+                "fecha": fecha_utc, "s": status, "round": round_num,
                 "hg": home_goals, "ag": away_goals,
                 "hxg": home_xg, "axg": away_xg
             })
@@ -1548,7 +1783,7 @@ async def _import_fixtures_with_xg(fixtures, league_name, league_uuid, season, a
             
             await session.commit()
         
-        if matches_imported % 10 == 0:
+        if matches_imported % 10 == 0 and matches_imported > 0:
             await activation_job_manager.publish_event(job_id, "fixture-imported", {
                 "matches_imported": matches_imported,
                 "teams_created": teams_created,
@@ -1619,6 +1854,28 @@ async def _run_activation_job(
                     "country": country, "season": season, "lt": "League",
                     "tt": "club", "ct": "league", "imp": "medium"
                 })
+                # Create league external mapping
+                await session.execute(text("""
+                    INSERT INTO league_external_mappings (id, internal_league_id, source, external_id)
+                    VALUES (:id, :lid, 'api_football', :eid)
+                    ON CONFLICT DO NOTHING
+                """), {"id": uuid4(), "lid": league_uuid, "eid": league_id})
+            await session.commit()
+        
+        # Create canonical_leagues entry BEFORE importing fixtures (FK constraint)
+        async with db_manager._get_session() as session:
+            await session.execute(text("""
+                INSERT INTO canonical_leagues (id, slug, display_name, country, season_type, current_season, is_active, created_at, updated_at, league_state)
+                VALUES (:id, :slug, :display_name, :country, :season_type, :season, true, NOW(), NOW(), 'active')
+                ON CONFLICT (id) DO UPDATE SET is_active = true, current_season = :season, updated_at = NOW()
+            """), {
+                "id": league_uuid,
+                "slug": league_name.lower().replace(" ", "-"),
+                "display_name": league_name,
+                "country": country,
+                "season": season,
+                "season_type": "cross_year" if country in ("England", "Spain", "Germany", "Italy", "France", "Netherlands", "Belgium", "Portugal", "Turkey", "Scotland", "World") else "calendar"
+            })
             await session.commit()
         
         await activation_job_manager.publish_event(job_id, "league-created", {
@@ -1663,8 +1920,15 @@ async def _run_activation_job(
                 api_client, db_manager, activation_job_manager, job_id
             )
             
-            # Check if ready (enough finished matches)
-            if matches_imported >= MIN_FINISHED_FOR_READY:
+            # Check readiness using TOTAL finished matches in DB (not just newly imported)
+            async with db_manager._get_session() as session:
+                r = await session.execute(text("""
+                    SELECT COUNT(*) FROM matches 
+                    WHERE league_id = :lid AND status = 'FT' AND home_goals IS NOT NULL
+                """), {"lid": league_uuid})
+                total_ft_in_db = r.scalar() or 0
+            
+            if total_ft_in_db >= MIN_FINISHED_FOR_READY:
                 break  # Ready, exit loop
             
             # Not enough, try previous season
@@ -1677,25 +1941,32 @@ async def _run_activation_job(
             else:
                 break  # No more attempts
         
-        # Completed - activate league in canonical_leagues
+        # Completed — update canonical_leagues with final season
         async with db_manager._get_session() as session:
             await session.execute(text("""
-                INSERT INTO canonical_leagues (id, slug, display_name, country, season_type, current_season, is_active, created_at, updated_at, league_state)
-                VALUES (:id, :slug, :display_name, :country, 'annual', :season, true, NOW(), NOW(), 'active')
-                ON CONFLICT (id) DO UPDATE SET is_active = true, updated_at = NOW()
-            """), {
-                "id": league_uuid,
-                "slug": league_name.lower().replace(" ", "-"),
-                "display_name": league_name,
-                "country": country,
-                "season": current_season
-            })
+                UPDATE canonical_leagues SET current_season = :season, updated_at = NOW()
+                WHERE id = :id
+            """), {"id": league_uuid, "season": current_season})
             await session.commit()
         
-        # Activate in canonical leagues
+        # Get final stats
+        async with db_manager._get_session() as session:
+            r = await session.execute(text("""
+                SELECT COUNT(*) as total,
+                       COUNT(CASE WHEN status = 'FT' THEN 1 END) as ft,
+                       COUNT(CASE WHEN status = 'NS' THEN 1 END) as ns,
+                       COUNT(CASE WHEN home_team_id IS NOT NULL AND away_team_id IS NOT NULL THEN 1 END) as with_teams
+                FROM matches WHERE league_id = :lid
+            """), {"lid": league_uuid})
+            stats = r.fetchone()
+        
         await activation_job_manager.publish_event(job_id, "league-activated", {
             "league_uuid": str(league_uuid),
-            "matches_imported": matches_imported
+            "matches_imported": matches_imported,
+            "total_matches": stats[0] if stats else 0,
+            "finished_matches": stats[1] if stats else 0,
+            "upcoming_matches": stats[2] if stats else 0,
+            "matches_with_teams": stats[3] if stats else 0,
         })
         
     except Exception as exc:

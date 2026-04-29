@@ -41,7 +41,17 @@ function MatchRow({ match, onGenerateMatch, predictingMatchId, prediction, predi
       })
     : '--:--'
 
-  console.log('[MatchRow] render:', match.home_team, 'prediction:', prediction ? 'YES' : 'NO', 'best_line:', prediction?.best_line ? 'YES' : 'NO')
+  // Usar picks existentes del API si no hay predicción en memoria
+  const existingPicks = match.existing_picks || []
+  const hasExistingPicks = existingPicks.length > 0
+  
+  // Encontrar el mejor pick existente (mayor edge)
+  const bestExistingPick = hasExistingPicks 
+    ? existingPicks.reduce((best, pick) => 
+        (!best || (pick.edge || 0) > (best.edge || 0)) ? pick : best, null)
+    : null
+
+  console.log('[MatchRow] render:', match.home_team, 'prediction:', prediction ? 'YES' : 'NO', 'existingPicks:', existingPicks.length, 'best_line:', prediction?.best_line ? 'YES' : 'NO')
 
   return (
     <div className="day-match-card">
@@ -59,9 +69,10 @@ function MatchRow({ match, onGenerateMatch, predictingMatchId, prediction, predi
         onClick={() => onGenerateMatch(match.match_id)}
         disabled={predictionBusy || predictingMatchId === match.match_id}
       >
-        {predictingMatchId === match.match_id ? 'Calculando...' : 'Generar pick'}
+        {predictingMatchId === match.match_id ? 'Calculando...' : hasExistingPicks ? 'Regenerar pick' : 'Generar pick'}
       </button>
 
+      {/* Mostrar predicción en memoria (recién generada) */}
       {prediction && (
         <div className="day-match-picks">
           <div className="day-picks-header">
@@ -98,6 +109,36 @@ function MatchRow({ match, onGenerateMatch, predictingMatchId, prediction, predi
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Mostrar picks existentes de la DB (si no hay predicción en memoria) */}
+      {!prediction && hasExistingPicks && (
+        <div className="day-match-picks">
+          <div className="day-picks-header">
+            <strong>✓ Pick guardado</strong>
+          </div>
+          <div className="day-picks-list">
+            {bestExistingPick && (
+              <div className={`day-pick-line day-pick-best ${bestExistingPick.result ? `pick-${bestExistingPick.result}` : ''}`}>
+                <span className="day-pick-main">
+                  {bestExistingPick.bet_type.toUpperCase()} {bestExistingPick.goal_line}
+                </span>
+                <span>Edge: {((bestExistingPick.edge || 0) * 100).toFixed(1)}%</span>
+                <span>Cuota: {bestExistingPick.opening_odds?.toFixed(2) || '-'}</span>
+                {bestExistingPick.result && (
+                  <span className={`pick-result pick-${bestExistingPick.result}`}>
+                    {bestExistingPick.result.toUpperCase()}
+                  </span>
+                )}
+              </div>
+            )}
+            {existingPicks.length > 1 && (
+              <div className="day-picks-more">
+                +{existingPicks.length - 1} líneas más
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>
